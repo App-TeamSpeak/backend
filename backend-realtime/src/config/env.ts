@@ -9,7 +9,7 @@ const optionalSetting = (schema: z.ZodType<string>) => z.preprocess(
   (value) => typeof value === 'string' && !value.trim() ? undefined : value, schema.optional(),
 );
 
-const environmentSchema = z.object({
+export const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(10000),
   CORS_ORIGINS: list,
@@ -19,9 +19,9 @@ const environmentSchema = z.object({
   FIREBASE_CLIENT_EMAIL: optionalSetting(z.string().email()),
   FIREBASE_PRIVATE_KEY: optionalSetting(z.string().min(1)),
   STUN_SERVER_URL: optionalSetting(z.string().min(1)),
-  TURN_SERVER_URL: z.string().url().optional(),
-  TURN_SERVER_USERNAME: z.string().optional(),
-  TURN_SERVER_CREDENTIAL: z.string().optional(),
+  TURN_SERVER_URL: optionalSetting(z.string().url()),
+  TURN_SERVER_USERNAME: optionalSetting(z.string().min(1)),
+  TURN_SERVER_CREDENTIAL: optionalSetting(z.string().min(1)),
 }).superRefine((value, context) => {
   const turnSettings = [value.TURN_SERVER_URL, value.TURN_SERVER_USERNAME, value.TURN_SERVER_CREDENTIAL];
   if (turnSettings.some(Boolean) && !turnSettings.every(Boolean)) {
@@ -35,16 +35,21 @@ const environmentSchema = z.object({
 
 export const env = environmentSchema.parse(process.env);
 
-export function getWebRtcIceServers() {
+type WebRtcEnvironment = Pick<
+  z.infer<typeof environmentSchema>,
+  'STUN_SERVER_URL' | 'TURN_SERVER_URL' | 'TURN_SERVER_USERNAME' | 'TURN_SERVER_CREDENTIAL'
+>;
+
+export function getWebRtcIceServers(configuration: WebRtcEnvironment = env) {
   const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
-    { urls: env.STUN_SERVER_URL ?? 'stun:stun.l.google.com:19302' },
+    { urls: configuration.STUN_SERVER_URL ?? 'stun:stun.l.google.com:19302' },
   ];
 
-  if (env.TURN_SERVER_URL && env.TURN_SERVER_USERNAME && env.TURN_SERVER_CREDENTIAL) {
+  if (configuration.TURN_SERVER_URL && configuration.TURN_SERVER_USERNAME && configuration.TURN_SERVER_CREDENTIAL) {
     iceServers.push({
-      urls: env.TURN_SERVER_URL,
-      username: env.TURN_SERVER_USERNAME,
-      credential: env.TURN_SERVER_CREDENTIAL,
+      urls: configuration.TURN_SERVER_URL,
+      username: configuration.TURN_SERVER_USERNAME,
+      credential: configuration.TURN_SERVER_CREDENTIAL,
     });
   }
 
