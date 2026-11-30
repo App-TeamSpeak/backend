@@ -6,18 +6,25 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 
 - `room:updated` (`{ roomId, name }`): el servidor lo emite a cada miembro conectado cuando cambia el nombre de la sala observada en Firestore.
 
-| Dirección | Evento | Payload mínimo |
-| --- | --- | --- |
-| cliente → servidor | `room:join` | `{ roomId }` |
-| cliente → servidor | `room:leave` | — |
-| cliente → servidor | `chat:send` | `{ text }` |
-| servidor → cliente | `chat:message` | `{ messageId, authorId, text, createdAt }` |
-| servidor → cliente | `room:joined` | `{ roomId, participants }` |
-| servidor → cliente | `room:participant-joined` | `{ userId }` |
-| servidor → cliente | `room:participant-left` | `{ userId }` |
-| servidor → cliente | `room:access-revoked` | `{ roomId, code }` |
-| bidireccional | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | señal WebRTC |
-| bidireccional | `media:state`, `screen:state` | estado del usuario |
+| Dirección | Evento | Payload / emisor → receptor | Fallos observables |
+| --- | --- | --- | --- |
+| cliente → servidor | `room:join` | `{ roomId }`; miembro autenticado → gateway | `ROOM_ID_REQUIRED`, `ROOM_ID_INVALID`, `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
+| cliente → servidor | `room:leave` | —; miembro autenticado → gateway | errores de autorización por `error:message` y acknowledgement |
+| cliente → servidor | `chat:send` | `{ text }`; miembro autenticado → gateway | `MESSAGE_INVALID` y errores de autorización |
+| servidor → cliente | `chat:message` | `{ messageId, authorId, text, createdAt }`; gateway → miembros de la sala | `EVENT_FAILED` si falla el envío |
+| servidor → cliente | `room:joined` | `{ roomId, participants, participantNames }`; gateway → socket que ingresó | no se emite si se rechaza el ingreso |
+| servidor → cliente | `room:participant-joined` | `{ userId, authorName }`; gateway → otros miembros al entrar el primer socket de ese UID | no se duplica por pestañas/conexiones adicionales del mismo UID |
+| servidor → cliente | `room:participant-left` | `{ userId }`; gateway → otros miembros al salir el último socket de ese UID | no se duplica por conexiones adicionales |
+| servidor → cliente | `room:access-revoked` | `{ roomId, code }`; gateway → socket afectado | `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
+| servidor → cliente | `webrtc:config` | `{ iceServers }`; gateway → socket autenticado que entra/reingresa | configuración TURN parcial impide iniciar el gateway |
+| cliente → servidor → cliente | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | payload opaco; emisor → gateway → otros sockets en su sala activa; gateway añade `fromUserId` verificado | errores de autorización por `error:message` y acknowledgement |
+| cliente → servidor → cliente | `media:state`, `screen:state` | payload opaco; emisor → gateway → otros sockets en su sala activa | errores de autorización por `error:message` y acknowledgement |
+| servidor → cliente | `error:message` | `{ code, message }`; gateway → socket emisor | error controlado sin detalles internos |
+
+Los eventos protegidos responden `ack({ ok: true })` cuando se aceptan. Si se
+envía un acknowledgement, un rechazo responde `{ ok: false, error: { code,
+message } }`. Una retransmisión sintética demuestra únicamente entrega Socket.IO;
+no establece conexiones `RTCPeerConnection` ni demuestra audio, video o relay TURN.
 
 La conexión requiere `socket.handshake.auth.token` con un Firebase ID token.
 
@@ -38,6 +45,17 @@ propietario o tenga membresía. Si se reconecta, el cliente vuelve a emitir
 Las demás conexiones de la sala reciben `room:participant-joined` con el primer
 socket de cada usuario y `room:participant-left` al salir el último. Un ID vacío
 produce `ROOM_ID_REQUIRED` y un ID mal formado, `ROOM_ID_INVALID`.
+
+Al entrar o reconectarse a una sala, el socket autenticado recibe
+`webrtc:config` con `{ iceServers }`: STUN usa `STUN_SERVER_URL` o el valor
+predeterminado `stun:stun.l.google.com:19302`. TURN se agrega cuando se definen
+juntas `TURN_SERVER_URL`, `TURN_SERVER_USERNAME` y `TURN_SERVER_CREDENTIAL`;
+el servicio rechaza una configuración parcial al iniciar. En producción se
+recomienda usar credenciales TURN temporales. Las ofertas, respuestas y
+candidatos ICE se retransmiten únicamente a los otros sockets de la sala activa,
+con el UID autenticado del emisor en `fromUserId`. Al abandonar la sala o
+desconectarse, `room:participant-left` permite a los clientes cerrar sus
+conexiones peer asociadas.
 
 Cuando se elimina una sala, cada conexión activa en esa sala recibe
 `room:access-revoked` con `{ roomId, code: 'ROOM_NOT_FOUND' }`. El gateway retira

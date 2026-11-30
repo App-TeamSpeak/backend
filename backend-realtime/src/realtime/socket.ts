@@ -2,7 +2,7 @@ import { requireCompleteProfile, ProfileAuthorizationError } from '../services/p
 import type { Server as HttpServer } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import { createAccountAccess } from './account-access';
-import { env } from '../config/env';
+import { env, getWebRtcIceServers } from '../config/env';
 import { FirebaseConfigurationError } from '../config/firebase';
 import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
@@ -237,6 +237,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
             attachRoomWatcher(roomId, (socket.data.roomGeneration as number | undefined) ?? 0);
           }
           socket.emit('room:joined', { roomId, ...roomParticipantDirectory(socket, roomId) });
+          socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
           ack?.({ ok: true });
           return;
         }
@@ -254,6 +255,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           return;
         }
         announceParticipant(socket, roomId);
+        socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
         schedulePresenceSync(roomId, socket.data.user.uid);
         ack?.({ ok: true });
       } finally { release(); }

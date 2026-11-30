@@ -17,6 +17,7 @@ vi.mock('../config/firebase', async (original) => ({
   watchAccountDeletion: mocks.watchAccountDeletion,
 }));
 import { AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
+import { getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
 import { createRealtimeServer } from './socket';
 import { TestSocketClient } from '../integration/socket-client';
@@ -123,6 +124,89 @@ it.each(events.slice(3))('relays authorized %s with the verified UID', async (ev
   await value.request('room:join', { roomId: 'room' }); await observer.request('room:join', { roomId: 'room' });
   expect(await value.request(event, { uid: 'forged', fixture: true })).toEqual({ ok: true });
   expect(await observer.wait(event)).toMatchObject({ fromUserId: 'user', payload: { fixture: true } });
+});
+
+it('sends ICE configuration only to the joining socket, including on a repeated join', async () => {
+  const member = await connected('member'); const peer = await connected('peer');
+  await member.request('room:join', { roomId: 'ice-config' });
+  await peer.request('room:join', { roomId: 'ice-config' });
+  await member.request('room:join', { roomId: 'ice-config' });
+
+  const configurations = (socket: TestSocketClient) => socket.received
+    .filter(([event]) => event === 'webrtc:config')
+    .map(([, payload]) => payload);
+
+  expect(configurations(member)).toEqual([
+    { iceServers: getWebRtcIceServers() },
+    { iceServers: getWebRtcIceServers() },
+  ]);
+  expect(configurations(peer)).toEqual([{ iceServers: getWebRtcIceServers() }]);
+});
+
+it.each([
+  ['webrtc:offer', { description: { type: 'offer', sdp: 'offer-sdp' }, fromUserId: 'spoofed' }],
+  ['webrtc:answer', { description: { type: 'answer', sdp: 'answer-sdp' }, fromUserId: 'spoofed' }],
+  ['webrtc:ice-candidate', { candidate: 'candidate:1', fromUserId: 'spoofed' }],
+] as const)('relays %s unchanged to room peers only', async (event, payload) => {
+  const sender = await connected('sender'); const peer = await connected('peer'); const outsider = await connected('outsider');
+  await sender.request('room:join', { roomId: 'rtc-room' });
+  await peer.request('room:join', { roomId: 'rtc-room' });
+  await outsider.request('room:join', { roomId: 'other-room' });
+
+  expect(await sender.request(event, payload)).toEqual({ ok: true });
+  expect(await peer.wait(event)).toEqual({ fromUserId: 'sender', payload });
+  await outsider.request('room:join', { roomId: 'other-room' });
+
+  expect(sender.received.some(([name]) => name === event)).toBe(false);
+  expect(outsider.received.some(([name]) => name === event)).toBe(false);
+});
+
+it('supports an offer and answer signal exchange between two authenticated peers', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob');
+  await alice.request('room:join', { roomId: 'offer-answer-room' });
+  await bob.request('room:join', { roomId: 'offer-answer-room' });
+
+  const offer = { description: { type: 'offer', sdp: 'synthetic-offer' } };
+  expect(await alice.request('webrtc:offer', offer)).toEqual({ ok: true });
+  expect(await bob.wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload: offer });
+
+  const answer = { description: { type: 'answer', sdp: 'synthetic-answer' } };
+  expect(await bob.request('webrtc:answer', answer)).toEqual({ ok: true });
+  expect(await alice.wait('webrtc:answer')).toEqual({ fromUserId: 'bob', payload: answer });
+});
+
+it('fans signaling out to the other three authenticated participants in a four-socket room', async () => {
+  const participants = await Promise.all(['alice', 'bob', 'carol', 'david'].map((uid) => connected(uid)));
+  for (const participant of participants) await participant.request('room:join', { roomId: 'four-socket-room' });
+
+  const payload = { description: { type: 'offer', sdp: 'synthetic-sdp' } };
+  expect(await participants[0].request('webrtc:offer', payload)).toEqual({ ok: true });
+  for (const receiver of participants.slice(1)) {
+    expect(await receiver.wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload });
+  }
+
+  expect(participants[0].received.filter(([event]) => event === 'webrtc:offer')).toHaveLength(0);
+  expect(participants.slice(1).flatMap((participant) => participant.received)
+    .filter(([event]) => event === 'webrtc:offer')).toHaveLength(3);
+});
+
+it('keeps signaling available to remaining peers after a participant leaves and reconnects', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob'); const carol = await connected('carol');
+  for (const participant of [alice, bob, carol]) await participant.request('room:join', { roomId: 'reconnect-room' });
+
+  await bob.request('room:leave');
+  expect(await alice.wait('room:participant-left')).toEqual({ userId: 'bob' });
+  const payload = { candidate: 'candidate:remaining-peers' };
+  expect(await alice.request('webrtc:ice-candidate', payload)).toEqual({ ok: true });
+  expect(await carol.wait('webrtc:ice-candidate')).toEqual({ fromUserId: 'alice', payload });
+
+  await bob.close();
+  const reconnectedBob = await connected('bob');
+  await reconnectedBob.request('room:join', { roomId: 'reconnect-room' });
+  expect(reconnectedBob.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ roomId: 'reconnect-room', participants: ['alice', 'carol', 'bob'] });
+  expect(reconnectedBob.received.filter(([event]) => event === 'webrtc:config')).toHaveLength(1);
+  expect(await alice.wait('room:participant-joined')).toMatchObject({ userId: 'bob' });
 });
 
 it('does not publish a join that finishes after a marker was detected', async () => {
