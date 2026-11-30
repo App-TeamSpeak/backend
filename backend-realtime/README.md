@@ -16,6 +16,7 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 | servidor → cliente | `room:participant-joined` | `{ userId }` |
 | servidor → cliente | `room:participant-left` | `{ userId }` |
 | servidor → cliente | `room:access-revoked` | `{ roomId, code }` |
+| servidor → cliente | `webrtc:config` | `{ iceServers }` |
 | bidireccional | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | señal WebRTC |
 | bidireccional | `media:state`, `screen:state` | estado del usuario |
 
@@ -38,6 +39,17 @@ propietario o tenga membresía. Si se reconecta, el cliente vuelve a emitir
 Las demás conexiones de la sala reciben `room:participant-joined` con el primer
 socket de cada usuario y `room:participant-left` al salir el último. Un ID vacío
 produce `ROOM_ID_REQUIRED` y un ID mal formado, `ROOM_ID_INVALID`.
+
+Al entrar o reconectarse a una sala, el socket autenticado recibe
+`webrtc:config` con `{ iceServers }`: STUN usa `STUN_SERVER_URL` o el valor
+predeterminado `stun:stun.l.google.com:19302`. TURN se agrega cuando se definen
+juntas `TURN_SERVER_URL`, `TURN_SERVER_USERNAME` y `TURN_SERVER_CREDENTIAL`;
+el servicio rechaza una configuración parcial al iniciar. En producción se
+recomienda usar credenciales TURN temporales. Las ofertas, respuestas y
+candidatos ICE se retransmiten únicamente a los otros sockets de la sala activa,
+con el UID autenticado del emisor en `fromUserId`. Al abandonar la sala o
+desconectarse, `room:participant-left` permite a los clientes cerrar sus
+conexiones peer asociadas.
 
 Cuando se elimina una sala, cada conexión activa en esa sala recibe
 `room:access-revoked` con `{ roomId, code: 'ROOM_NOT_FOUND' }`. El gateway retira
