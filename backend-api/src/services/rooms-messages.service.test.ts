@@ -2,7 +2,7 @@ import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { messageHistoryQuerySchema } from '../validators/message.validator';
 import { createMessage, listMessages } from './messages.service';
-import { createRoom, deleteRoom, getRoom, joinRoom, listRooms, updateRoom } from './rooms.service';
+import { createRoom, deleteRoom, getRoom, joinRoom, listRoomParticipants, listRooms, updateRoom } from './rooms.service';
 
 type Stored = Record<string, unknown>;
 
@@ -31,7 +31,7 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
     doc: vi.fn((id?: string) => kind === 'accountDeletions'
       ? { id, get: vi.fn(async () => ({ exists: id === initial.deletingUid, data: () => ({ status: 'pending' }) })) }
       : kind === 'users'
-        ? { id, get: vi.fn(async () => ({ exists: id !== undefined && users.has(id), data: () => (id !== undefined ? users.get(id) : undefined) })) }
+        ? { id, get: vi.fn(async () => ({ id, exists: id !== undefined && users.has(id), data: () => (id !== undefined ? users.get(id) : undefined) })) }
         : ref(kind, id, roomId)),
     where: vi.fn((_field: string, _operator: string, value: unknown) => ({ get: vi.fn(async () => ({ docs: [...rooms.values()].filter(room => room.ownerId === value).map(data => ({ data: () => data })) })) })),
     orderBy: vi.fn(() => ({
@@ -150,6 +150,26 @@ describe('rooms and messages services', () => {
     const fake = database({ rooms: [room], members: [{ roomId: 'room-1', uid: 'member' }] });
     await expect(getRoom('member', 'room-1', fake.db)).resolves.toMatchObject({ roomId: 'room-1' });
     await expect(getRoom('stranger', 'room-1', fake.db)).rejects.toMatchObject({ code: 'ROOM_ACCESS_DENIED' });
+  });
+
+  it('returns only connected room members with the public avatar fields', async () => {
+    const timestamp = Timestamp.fromMillis(1_000);
+    const profile = (uid: string, nombre: string, apellido: string, avatarUrl: string | null) => ({
+      uid, email: `${uid}@example.test`, nombre, apellido, username: `${uid}_user`, usernameKey: `${uid}_user`,
+      avatarUrl, profileStatus: 'complete' as const, createdAt: timestamp, updatedAt: timestamp,
+    });
+    const fake = database({
+      rooms: [room],
+      members: [{ roomId: room.roomId, uid: 'owner' }, { roomId: room.roomId, uid: 'member' }, { roomId: room.roomId, uid: 'offline' }],
+      presence: [{ roomId: room.roomId, uid: 'owner' }, { roomId: room.roomId, uid: 'member' }],
+      users: [profile('owner', 'Ana', 'Pérez', null), profile('member', 'Luis', 'Herrera', 'https://cdn.example.test/luis.png'), profile('offline', 'Offline', 'Member', null)],
+    });
+
+    await expect(listRoomParticipants('member', room.roomId, fake.db)).resolves.toEqual([
+      { uid: 'owner', name: 'Ana Pérez', avatarUrl: null },
+      { uid: 'member', name: 'Luis Herrera', avatarUrl: 'https://cdn.example.test/luis.png' },
+    ]);
+    await expect(listRoomParticipants('stranger', room.roomId, fake.db)).rejects.toMatchObject({ statusCode: 403, code: 'ROOM_ACCESS_DENIED' });
   });
 
   it('joins, updates, lists, and deletes a room with its nested data', async () => {

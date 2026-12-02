@@ -20,6 +20,7 @@ describe('TeamSpeak API base', () => {
     expect(response.status).toBe(200);
     expect(response.body.info.title).toBe('TeamSpeak Study Room API');
     expect(response.body.paths['/api/rooms']).toBeDefined();
+    expect(response.body.paths['/api/rooms/{roomId}/participants']).toBeDefined();
   });
 
   it('protege las rutas privadas antes de acceder al servicio Firebase', async () => {

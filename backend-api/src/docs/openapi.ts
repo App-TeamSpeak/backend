@@ -325,6 +325,28 @@ export const openapi = {
         },
       },
     },
+    '/api/rooms/{roomId}/participants': {
+      get: {
+        tags: ['Rooms'],
+        security: [{ bearerAuth: [] }],
+        summary: 'Lista los participantes conectados y sus avatares',
+        description: 'Requiere acceso a la sala. Solo devuelve participantes con presencia activa y expone uid, nombre y avatarUrl; no devuelve correo ni otros campos del perfil.',
+        parameters: [{ name: 'roomId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          ...roomAccessErrors,
+          200: { description: 'Participantes conectados', content: { 'application/json': { schema: {
+            type: 'object', required: ['success', 'data'], properties: {
+              success: { type: 'boolean', enum: [true] },
+              data: { type: 'array', items: { type: 'object', required: ['uid', 'name', 'avatarUrl'], properties: {
+                uid: { type: 'string' }, name: { type: 'string' }, avatarUrl: { type: 'string', nullable: true, format: 'uri' },
+              } } },
+            },
+          } } } },
+          403: { description: 'ROOM_ACCESS_DENIED o cuenta sin acceso a recursos privados' },
+          404: { description: 'ROOM_NOT_FOUND' },
+        },
+      },
+    },
     '/api/rooms/{roomId}/join': {
       post: {
         tags: ['Rooms'],
