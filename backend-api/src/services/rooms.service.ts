@@ -2,6 +2,7 @@ import { Timestamp, type Firestore, type DocumentSnapshot } from 'firebase-admin
 import { AppError } from '../middleware/errors';
 import { assertNoAccountDeletion } from './account-state.service';
 import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, getRoomPresenceCollection, withFirestore } from './firestore.service';
+import { roomParticipantProfile } from './users.service';
 import type { RoomDocument } from './firestore.documents';
 
 async function memberSnapshot(roomId: string, uid: string, db: Firestore) {
@@ -53,6 +54,25 @@ export async function createRoom(uid: string, name: string, db?: Firestore) {
   }, db);
 }
 export async function getRoom(uid: string, roomId: string, db?: Firestore) { return withFirestore(async firestore => serialize(await requireRoom(roomId, uid, firestore), firestore), db); }
+export async function listRoomParticipants(uid: string, roomId: string, db?: Firestore) {
+  return withFirestore(async firestore => {
+    await requireRoom(roomId, uid, firestore);
+    const presence = await getRoomPresenceCollection(roomId, firestore).get();
+    const userRefs = presence.docs
+      .map(document => typeof document.data().uid === 'string' ? document.data().uid as string : document.id)
+      .filter((participantUid, index, values) => participantUid.length > 0 && values.indexOf(participantUid) === index)
+      .map(participantUid => getFirestoreCollections(firestore).users.doc(participantUid));
+    const profiles = [];
+    for (let index = 0; index < userRefs.length; index += 100) {
+      profiles.push(...await firestore.getAll(...userRefs.slice(index, index + 100)));
+    }
+    return profiles.flatMap(snapshot => {
+      if (!snapshot.exists) return [];
+      const participant = roomParticipantProfile(snapshot.id, snapshot.data());
+      return participant ? [participant] : [];
+    });
+  }, db);
+}
 function requireOwner(snapshot: DocumentSnapshot<RoomDocument>, uid: string): RoomDocument {
   const room = snapshot.data();
   if (!room) throw new AppError(404, 'ROOM_NOT_FOUND', 'La sala no existe.');

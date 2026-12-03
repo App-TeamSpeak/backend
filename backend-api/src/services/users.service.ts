@@ -38,6 +38,11 @@ function inspectProfile(value: unknown, uid: string) {
   const complete = storedProfileSchema.safeParse(value);
   return { partial: data, complete: complete.success ? complete.data : null };
 }
+export function roomParticipantProfile(uid: string, value: unknown) {
+  const profile = inspectProfile(value, uid).complete;
+  if (!profile) return null;
+  return { uid, name: `${profile.nombre} ${profile.apellido}`.trim(), avatarUrl: profile.avatarUrl };
+}
 function serialize(profile: UserDocument) {
   return { ...profile, createdAt: profile.createdAt.toDate().toISOString(), updatedAt: profile.updatedAt.toDate().toISOString() };
 }
