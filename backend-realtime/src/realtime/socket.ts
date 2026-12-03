@@ -318,7 +318,20 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         report(socket, code, ack);
       }
     });
-    for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'media:state', 'screen:state']) {
+    // ICE candidates arrive in bursts. Keep the long-lived Firebase account
+    // watcher and active-room membership as the authorization boundary, but
+    // do not perform a Firestore read for every signaling packet.
+    for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate']) {
+      socket.on(event, (payload: unknown, ack?: Ack) => {
+        const roomId = socket.data.roomId as string | undefined;
+        const allowed = socket.connected && !stopping && !socket.data.accountAccessBlocked;
+        if (!allowed) { report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
+        if (!roomId || !socket.rooms.has(roomId)) { report(socket, 'ROOM_ACCESS_DENIED', ack); return; }
+        socket.to(roomId).emit(event, { fromUserId: socket.data.user.uid, payload });
+        ack?.({ ok: true });
+      });
+    }
+    for (const event of ['media:state', 'screen:state']) {
       protect(event, (payload, allowed, ack) => {
         const roomId = socket.data.roomId as string | undefined;
         const generation = socket.data.roomGeneration as number | undefined;
