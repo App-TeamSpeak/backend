@@ -258,13 +258,14 @@ se consulta accountDeletions/{uid}. Toda existencia bloquea: pending, blocked,
 completed, estado desconocido o documento malformado. Nunca se recrea permiso
 por interpretar el contenido. No se escribe en esa colección.
 
-Los ocho eventos room:join, room:leave, chat:send, webrtc:offer, webrtc:answer,
-webrtc:ice-candidate, media:state y screen:state comparten el mismo wrapper.
-Cada evento vuelve a consultar el marcador con el UID de socket.data.user, sin
-caché de ausencia. El servicio usa una lectura acotada de la infraestructura
-Firebase propia, revalidando configuración antes y después de la lectura; no
-conserva clientes suministrados por el llamador. Auth continúa siendo privado.
-La operación de verificación revalida también al finalizar.
+Los eventos room:join, room:leave, chat:send, media:state y screen:state usan
+el wrapper de autorización por evento y vuelven a consultar el marcador con el
+UID verificado, sin caché de ausencia. Las señales webrtc:offer, webrtc:answer y
+webrtc:ice-candidate usan un camino síncrono: requieren un socket conectado,
+cuenta no bloqueada por el supervisor y pertenencia a su sala activa. No hacen
+una lectura Firestore por paquete, porque ICE puede emitir candidatos en ráfagas.
+La cuenta se verifica al conectar y el watcher de accountDeletions bloquea y
+desconecta sockets cuando detecta una revocación. Auth continúa siendo privado.
 
 La espera de Authentication y la lectura Firestore tienen un límite de 5 segundos
 cada una. Ante error o timeout no se acepta la conexión ni se ejecuta el evento.
@@ -311,8 +312,8 @@ al usuario de todas sus sesiones ni comprueba revocación en cada evento.
 
 Coste: aproximadamente una lectura de marcador por intento de conexión y una
 por evento protegido, además de la comprobación Auth con revocación por conexión.
-ICE puede producir muchas lecturas (N candidatos implican aproximadamente N
-lecturas). No se añadió caché negativa, Redis ni otra infraestructura.
+Las señales ICE no añaden lecturas por candidato. No se añadió caché negativa,
+Redis ni otra infraestructura.
 
 Las pruebas de socket usan WebSocket nativo de Node 24 y un cliente mínimo de
 Engine.IO v4/Socket.IO para el namespace predeterminado, solo en tests.
@@ -370,8 +371,8 @@ no un rate limiter, una cuota distribuida ni una defensa general frente a
 inundaciones de conexiones/handshakes o tráfico de red. El handshake conserva
 su comportamiento previo y no consume este presupuesto de eventos. Dos sockets
 mantienen presupuestos individuales independientes mientras exista capacidad
-compartida. Una carga legítima intensa de ICE puede requerir reintentos y recibirá
-rechazos explícitos en vez de una cola creciente.
+compartida. Una carga legítima intensa de eventos protegidos puede recibir rechazos explícitos
+en vez de una cola creciente; la señalización ICE no consume ese presupuesto.
 
 Las regresiones usan consultas controladas y transporte WebSocket real:
 ráfaga de 1000 eventos (dos lecturas admitidas y 998 rechazos con acknowledgement),

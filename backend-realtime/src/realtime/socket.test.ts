@@ -62,7 +62,7 @@ it.each(['ACCOUNT_UNAVAILABLE', 'AUTHORIZATION_UNAVAILABLE'] as const)('denies h
   expect(mocks.requireActiveAccount).toHaveBeenCalledTimes(2); expect(io.sockets.sockets.size).toBe(0);
 });
 const events = ['room:join', 'room:leave', 'chat:send', 'webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'media:state', 'screen:state'];
-it.each(events)('blocks %s after the handshake without executing the handler', async (event) => {
+it.each(events.filter((event) => !event.startsWith('webrtc:')))('blocks %s after the handshake without executing the handler', async (event) => {
   const value = await connected(); await value.request('room:join', { roomId: 'room' });
   const observer = await connected('observer'); await observer.request('room:join', { roomId: 'room' });
   mocks.requireActiveAccount.mockImplementation(async (uid) => { if (uid === 'user') throw new AccountAuthorizationError('ACCOUNT_UNAVAILABLE'); });
@@ -73,6 +73,15 @@ it.each(events)('blocks %s after the handshake without executing the handler', a
   expect(observed.filter(([name]) => name !== 'room:participant-left')).toEqual([]);
   expect(io.sockets.adapter.rooms.get('room')?.size).toBe(1); expect(io.sockets.adapter.rooms.has('other')).toBe(false);
 });
+it.each(events.slice(3, 6))('blocks %s when the account watcher has marked the socket unavailable', async (event) => {
+  const value = await connected(); await value.request('room:join', { roomId: 'room' });
+  const serverSocket = [...io.sockets.sockets.values()].find((socket) => socket.data.user?.uid === 'user');
+  expect(serverSocket).toBeDefined();
+  serverSocket!.data.accountAccessBlocked = true;
+  expect(await value.request(event, { toUserId: 'observer', candidate: { candidate: 'candidate:blocked' } }))
+    .toMatchObject({ ok: false, error: { code: 'ACCOUNT_UNAVAILABLE' } });
+});
+
 it('fails closed on Firestore failure without a broadcast; a later event checks again', async () => {
   const value = await connected(); await value.request('room:join', { roomId: 'room' });
   mocks.requireActiveAccount.mockRejectedValueOnce(new Error('PRIVATE'));
@@ -173,6 +182,21 @@ it('supports an offer and answer signal exchange between two authenticated peers
   const answer = { description: { type: 'answer', sdp: 'synthetic-answer' } };
   expect(await bob.request('webrtc:answer', answer)).toEqual({ ok: true });
   expect(await alice.wait('webrtc:answer')).toEqual({ fromUserId: 'bob', payload: answer });
+});
+
+it('relays an ICE candidate burst without per-candidate account reads', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob'); const outsider = await connected('outsider');
+  await alice.request('room:join', { roomId: 'ice-burst-room' });
+  await bob.request('room:join', { roomId: 'ice-burst-room' });
+  await outsider.request('room:join', { roomId: 'other-room' });
+  mocks.startAccountAuthorization.mockClear();
+
+  const candidates = Array.from({ length: 20 }, (_, index) => ({ toUserId: 'bob', candidate: { candidate: `candidate:${index}` } }));
+  expect(await Promise.all(candidates.map((payload) => alice.request('webrtc:ice-candidate', payload))))
+    .toEqual(candidates.map(() => ({ ok: true })));
+  expect(bob.received.filter(([event]) => event === 'webrtc:ice-candidate')).toHaveLength(candidates.length);
+  expect(outsider.received.some(([event]) => event === 'webrtc:ice-candidate')).toBe(false);
+  expect(mocks.startAccountAuthorization).not.toHaveBeenCalled();
 });
 
 it('fans signaling out to the other three authenticated participants in a four-socket room', async () => {
@@ -288,12 +312,20 @@ it('retains capacity after timeout until SDK settlement, and a late resolution n
   expect(await actor.request('screen:state', {})).toEqual({ ok: true });
   expect(actor.received.filter(([event]) => event === 'chat:message')).toHaveLength(0);
 });
-it('applies the same admission gate to all eight events', async () => {
-  const actor = await connected(); const reads = [deferred(), deferred()];
+it('keeps WebRTC signaling outside the per-event authorization admission gate', async () => {
+  const actor = await connected(); await actor.request('room:join', { roomId: 'signal-burst' });
+  mocks.startAccountAuthorization.mockClear();
+  const reads = [deferred(), deferred()];
   mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
   const admitted = [actor.request('media:state', {}), actor.request('screen:state', {})];
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
-  for (const event of events) expect(await actor.request(event, {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  for (const event of events.filter((name) => !name.startsWith('webrtc:'))) {
+    expect(await actor.request(event, {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  }
+  for (const event of events.filter((name) => name.startsWith('webrtc:'))) {
+    expect(await actor.request(event, { toUserId: 'peer', description: { type: 'offer', sdp: 'sdp' }, candidate: { candidate: 'candidate:1' } }))
+      .toEqual({ ok: true });
+  }
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2);
   reads.forEach((read) => read.resolve()); await Promise.all(admitted);
 });
