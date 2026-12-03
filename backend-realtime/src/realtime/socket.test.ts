@@ -61,7 +61,7 @@ it.each(['ACCOUNT_UNAVAILABLE', 'AUTHORIZATION_UNAVAILABLE'] as const)('denies h
   for (let n = 0; n < 2; n++) expect(await client().wait('connect_error')).toMatchObject({ message: code, data: { code } });
   expect(mocks.requireActiveAccount).toHaveBeenCalledTimes(2); expect(io.sockets.sockets.size).toBe(0);
 });
-const events = ['room:join', 'room:leave', 'chat:send', 'webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'media:state', 'screen:state'];
+const events = ['room:join', 'room:leave', 'chat:send', 'webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'webrtc:ice-restart-request', 'media:state', 'screen:state'];
 it.each(events.filter((event) => !event.startsWith('webrtc:')))('blocks %s after the handshake without executing the handler', async (event) => {
   const value = await connected(); await value.request('room:join', { roomId: 'room' });
   const observer = await connected('observer'); await observer.request('room:join', { roomId: 'room' });
@@ -182,6 +182,20 @@ it('supports an offer and answer signal exchange between two authenticated peers
   const answer = { description: { type: 'answer', sdp: 'synthetic-answer' } };
   expect(await bob.request('webrtc:answer', answer)).toEqual({ ok: true });
   expect(await alice.wait('webrtc:answer')).toEqual({ fromUserId: 'bob', payload: answer });
+});
+
+it('relays an ICE restart request only to authenticated peers in the active room', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob'); const outsider = await connected('outsider');
+  await alice.request('room:join', { roomId: 'restart-room' });
+  await bob.request('room:join', { roomId: 'restart-room' });
+  await outsider.request('room:join', { roomId: 'other-room' });
+  mocks.startAccountAuthorization.mockClear();
+
+  const request = { toUserId: 'alice' };
+  expect(await bob.request('webrtc:ice-restart-request', request)).toEqual({ ok: true });
+  expect(await alice.wait('webrtc:ice-restart-request')).toEqual({ fromUserId: 'bob', payload: request });
+  expect(outsider.received.some(([event]) => event === 'webrtc:ice-restart-request')).toBe(false);
+  expect(mocks.startAccountAuthorization).not.toHaveBeenCalled();
 });
 
 it('relays an ICE candidate burst without per-candidate account reads', async () => {

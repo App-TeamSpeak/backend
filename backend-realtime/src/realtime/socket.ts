@@ -321,7 +321,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     // ICE candidates arrive in bursts. Keep the long-lived Firebase account
     // watcher and active-room membership as the authorization boundary, but
     // do not perform a Firestore read for every signaling packet.
-    for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate']) {
+    for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'webrtc:ice-restart-request']) {
       socket.on(event, (payload: unknown, ack?: Ack) => {
         const roomId = socket.data.roomId as string | undefined;
         const allowed = socket.connected && !stopping && !socket.data.accountAccessBlocked;
