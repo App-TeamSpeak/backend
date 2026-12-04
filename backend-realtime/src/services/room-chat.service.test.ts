@@ -15,11 +15,13 @@ function makeDb(options: {
   del?: ReturnType<typeof vi.fn>;
   roomError?: unknown;
   memberError?: unknown;
+  deletionStatus?: string;
 } = {}) {
   const create = options.create ?? vi.fn().mockResolvedValue(undefined);
   const update = options.update ?? vi.fn().mockResolvedValue(undefined);
   const set = options.set ?? vi.fn().mockResolvedValue(undefined);
   const del = options.del ?? vi.fn().mockResolvedValue(undefined);
+  const markerRead = vi.fn().mockResolvedValue({ exists: Boolean(options.deletionStatus), data: () => ({ status: options.deletionStatus }) });
   const room: NonNullable<typeof options.room> = options.room ?? { exists: true, data: () => ({ ownerId: 'owner-1' }) };
   const roomRef = {
     id: 'room-1',
@@ -61,6 +63,9 @@ function makeDb(options: {
       await create.mock.results.at(-1)?.value;
     },
     collection: (name: string) => {
+      if (name === 'accountDeletions') return {
+        doc: () => ({ get: markerRead }),
+      };
       if (name !== 'rooms') throw new Error(`Unexpected collection: ${name}`);
       return {
         doc: () => roomRef,
@@ -68,10 +73,18 @@ function makeDb(options: {
     },
   };
   mocks.getFirestoreDb.mockReturnValue(db);
-  return { db, create, update, set, del, roomRef };
+  return { db, create, update, set, del, roomRef, markerRead };
 }
 
 beforeEach(() => vi.resetAllMocks());
+
+it.each(['pending', 'blocked', 'completed', 'unknown'] as const)('BUG-006: refuses realtime message persistence for %s deletion marker', async status => {
+  const { create, update } = makeDb({ deletionStatus: status });
+  await expect(persistRoomMessage('room-1', 'owner-1', 'late message'))
+    .rejects.toEqual(new RoomChatError('ACCOUNT_UNAVAILABLE'));
+  expect(create).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+});
 
 it('allows room owner without requiring member doc', async () => {
   makeDb({ room: { exists: true, data: () => ({ ownerId: 'user-1' }) }, member: { exists: false } });
@@ -103,7 +116,7 @@ it('maps Firestore read errors to AUTHORIZATION_UNAVAILABLE', async () => {
 });
 
 it('persists message in rooms/{roomId}/messages and updates room lastActivityAt', async () => {
-  const { create, update, roomRef } = makeDb();
+  const { create, update, roomRef, markerRead } = makeDb();
   const saved = await persistRoomMessage('room-1', 'user-1', 'Hola equipo');
   expect(saved.messageId).toBe('msg-123');
   expect(saved.authorId).toBe('user-1');
@@ -117,6 +130,39 @@ it('persists message in rooms/{roomId}/messages and updates room lastActivityAt'
     createdAt: expect.any(Timestamp),
   }));
   expect(update).toHaveBeenCalledWith(roomRef, { lastActivityAt: expect.any(Timestamp) });
+  expect(markerRead).toHaveBeenCalledOnce();
+});
+
+it('BUG-006: an owner without a membership can still persist when no deletion marker exists', async () => {
+  const { create } = makeDb({ room: { exists: true, data: () => ({ ownerId: 'owner-1' }) }, member: { exists: false } });
+  await expect(persistRoomMessage('room-1', 'owner-1', 'Hola')).resolves.toMatchObject({ authorId: 'owner-1' });
+  expect(create).toHaveBeenCalledOnce();
+});
+
+it('BUG-006: rechecks a marker when Firestore retries a transaction after a concurrent creation', async () => {
+  const { db, markerRead } = makeDb();
+  markerRead.mockResolvedValueOnce({ exists: false }).mockResolvedValue({ exists: true });
+  const committed: unknown[] = [];
+  let attempts = 0;
+  db.runTransaction = async operation => {
+    for (let n = 0; n < 2; n += 1) {
+      attempts += 1;
+      const staged: unknown[] = [];
+      await operation({
+        get: ref => ref.get(),
+        create: vi.fn((ref, value) => { staged.push({ ref, value }); }),
+        update: vi.fn(),
+        set: vi.fn(),
+      });
+      if (n === 0) continue; // Simulate a conflict: the first attempt did not commit.
+      committed.push(...staged);
+    }
+  };
+  await expect(persistRoomMessage('room-1', 'owner-1', 'late message'))
+    .rejects.toEqual(new RoomChatError('ACCOUNT_UNAVAILABLE'));
+  expect(attempts).toBe(2);
+  expect(markerRead).toHaveBeenCalledTimes(2);
+  expect(committed).toHaveLength(0);
 });
 
 it('syncs active presence and updates lastActivityAt only while the room exists', async () => {

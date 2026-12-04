@@ -19,7 +19,10 @@ export const environmentSchema = z.object({
   FIREBASE_CLIENT_EMAIL: optionalSetting(z.string().email()),
   FIREBASE_PRIVATE_KEY: optionalSetting(z.string().min(1)),
   STUN_SERVER_URL: optionalSetting(z.string().min(1)),
-  TURN_SERVER_URL: optionalSetting(z.string().url()),
+  TURN_SERVER_URL: optionalSetting(z.string().min(1).refine((value) => value.split(',').every((url) => {
+    const normalized = url.trim();
+    return /^turns?:/i.test(normalized) && z.string().url().safeParse(normalized).success;
+  }), { message: 'TURN_SERVER_URL debe contener URLs turn: o turns: válidas, separadas por comas.' })),
   TURN_SERVER_USERNAME: optionalSetting(z.string().min(1)),
   TURN_SERVER_CREDENTIAL: optionalSetting(z.string().min(1)),
 }).superRefine((value, context) => {
@@ -47,7 +50,9 @@ export function getWebRtcIceServers(configuration: WebRtcEnvironment = env) {
 
   if (configuration.TURN_SERVER_URL && configuration.TURN_SERVER_USERNAME && configuration.TURN_SERVER_CREDENTIAL) {
     iceServers.push({
-      urls: configuration.TURN_SERVER_URL,
+      urls: configuration.TURN_SERVER_URL.includes(',')
+        ? configuration.TURN_SERVER_URL.split(',').map((url) => url.trim())
+        : configuration.TURN_SERVER_URL,
       username: configuration.TURN_SERVER_USERNAME,
       credential: configuration.TURN_SERVER_CREDENTIAL,
     });

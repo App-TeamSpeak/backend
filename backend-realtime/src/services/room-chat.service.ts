@@ -2,7 +2,7 @@ import { Timestamp } from 'firebase-admin/firestore';
 import { getFirestoreDb } from '../config/firebase';
 import { withAuthorizationTimeout } from './account-state.service';
 
-export type RoomChatErrorCode = 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED' | 'AUTHORIZATION_UNAVAILABLE' | 'EVENT_FAILED';
+export type RoomChatErrorCode = 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED' | 'ACCOUNT_UNAVAILABLE' | 'AUTHORIZATION_UNAVAILABLE' | 'EVENT_FAILED';
 
 export class RoomChatError extends Error {
   constructor(public readonly code: RoomChatErrorCode) {
@@ -53,10 +53,12 @@ export async function persistRoomMessage(
   assertValidId(uid, 'EVENT_FAILED');
   const db = getFirestoreDb();
   const roomRef = db.collection('rooms').doc(roomId);
+  const deletionRef = db.collection('accountDeletions').doc(uid);
   const ref = roomRef.collection('messages').doc();
   const createdAt = Timestamp.now();
   try {
     await db.runTransaction(async transaction => {
+      if ((await transaction.get(deletionRef)).exists) throw new RoomChatError('ACCOUNT_UNAVAILABLE');
       const room = await transaction.get(roomRef);
       if (!room.exists) throw new RoomChatError('ROOM_NOT_FOUND');
       const ownerId: unknown = room.get('ownerId');

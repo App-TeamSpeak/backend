@@ -42,11 +42,14 @@ export function createRealtimeRuntime() {
   function start(port = env.PORT) {
     if (stopping) return Promise.reject(new Error('REALTIME_STOPPING'));
     if (starting) return starting;
+    const labBindHost = process.env.TEAMSPEAK_LAB_BIND_HOST;
+    if (labBindHost && (labBindHost !== '127.0.0.1' || env.NODE_ENV !== 'test'
+      || env.FIREBASE_PROJECT_ID !== 'demo-teamspeak-tests')) return Promise.reject(new Error('LAB_BIND_INVALID'));
     starting = new Promise<void>((resolve, reject) => {
       const failed = (error: Error) => { httpServer.off('listening', listening); reject(error); };
       const listening = () => { httpServer.off('error', failed); resolve(); };
       httpServer.once('error', failed); httpServer.once('listening', listening);
-      httpServer.listen(port, '0.0.0.0');
+      httpServer.listen(port, labBindHost ?? '0.0.0.0');
     });
     return starting;
   }
