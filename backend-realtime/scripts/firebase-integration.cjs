@@ -20,6 +20,7 @@ for (const [key, required] of Object.entries({ FIRESTORE_EMULATOR_HOST: firestor
   if (process.env[key] && process.env[key] !== required) throw new Error('Unsafe inherited emulator/project configuration.');
 }
 const runOnly = process.argv.includes('--run');
+const vitestArgs = process.argv.slice(2).filter((argument) => argument !== '--run');
 if (runOnly && (process.env.FIRESTORE_EMULATOR_HOST !== firestoreHost || process.env.FIREBASE_AUTH_EMULATOR_HOST !== authHost
   || process.env.TEAMSPEAK_ENABLE_REALTIME_EMULATOR_TESTS !== 'true')) throw new Error('Use the full realtime integration launcher.');
 const directory = mkdtempSync(path.join(tmpdir(), 'teamspeak-realtime-emulators-'));
@@ -37,14 +38,14 @@ const isolated = {
 };
 let result;
 if (runOnly) {
-  result = spawnSync(process.execPath, [path.join(root, 'node_modules/vitest/vitest.mjs'), 'run', '--config', 'vitest.integration.config.ts'], { cwd: root, env: isolated, stdio: 'inherit' });
+  result = spawnSync(process.execPath, [path.join(root, 'node_modules/vitest/vitest.mjs'), 'run', '--config', 'vitest.integration.config.ts', ...vitestArgs], { cwd: root, env: isolated, stdio: 'inherit' });
 } else {
   config.emulators.firestore = { host: '127.0.0.1', port: firestorePort };
   config.emulators.auth = { host: '127.0.0.1', port: authPort };
   config.firestore.rules = path.join(root, 'firestore.emulator.rules');
   const filename = path.join(directory, 'firebase.json'); writeFileSync(filename, JSON.stringify(config));
   const quote = (value) => `'${value.replace(/'/g, `'"'"'`)}'`;
-  const command = `${quote(process.execPath)} ${quote(__filename)} --run`;
+  const command = `${[process.execPath, __filename, '--run', ...vitestArgs].map(quote).join(' ')}`;
   result = spawnSync(process.env.TEAMSPEAK_FIREBASE_CLI || 'firebase', ['emulators:exec', '--only', 'firestore,auth', '--project', project,
     '--config', filename, '--non-interactive', command], { cwd: directory, env: isolated, stdio: 'inherit' });
 }

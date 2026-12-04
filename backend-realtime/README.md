@@ -187,6 +187,7 @@ npm run typecheck
 npm run build
 DOTENV_CONFIG_PATH=/dev/null npm run test:coverage
 node scripts/firebase-integration.cjs
+npm run test:bug-006:emulator
 # Si los puertos están ocupados, no detener servicios ajenos:
 TEAMSPEAK_FIRESTORE_PORT=8082 TEAMSPEAK_AUTH_PORT=9100 node scripts/firebase-integration.cjs
 ```
@@ -206,6 +207,12 @@ en paralelo con las suites de backend-api sobre el mismo proyecto demo.
 La configuración de integración está separada de la unitaria y usa orden
 mezclado con semilla 42. Las reglas locales deniegan acceso de clientes no Admin;
 no son reglas de producción ni una prueba de IAM.
+
+La regresión BUG-006 pausa una transacción real tras leer el marcador ausente y
+demuestra que la creación concurrente del marcador se serializa con el guardado:
+el guardado ya iniciado termina antes del marcador y el siguiente guardado lo
+rechaza sin modificar sala ni mensajes. Esto verifica serialización de la
+transacción; no fuerza ni verifica un retry real del SDK.
 
 Las unitarias de construcción utilizan SDK reales sin solicitudes remotas;
 las fallas parciales y errores de cierre usan mocks. Las inspecciones privadas
