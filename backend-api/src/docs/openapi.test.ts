@@ -21,6 +21,15 @@ function matches(value: unknown, schema: Record<string, any>): boolean {
 }
 const profile = { uid: 'uid-1', email: 'ana@example.com', nombre: 'Ana', apellido: 'Pérez', username: 'Ana-User1', usernameKey: 'ana-user1', avatarUrl: null, profileStatus: 'complete', createdAt: '2026-11-09T00:00:00.000Z', updatedAt: '2026-11-09T00:00:00.000Z' };
 describe('OpenAPI user contracts', () => {
+  it('documents every public API health operation and current account deletion behavior', () => {
+    expect(openapi.paths['/health/firestore'].get.responses).toMatchObject({
+      200: { description: expect.any(String) },
+      503: { description: expect.any(String) },
+    });
+    expect(openapi.info.description).not.toContain('La eliminación real aún no está implementada');
+    expect(openapi.paths['/api/users/me'].delete.summary).toContain('eliminación');
+  });
+
   it.each([
     { uid: profile.uid, profileStatus: 'incomplete', profile: null },
     { uid: profile.uid, profileStatus: 'complete', profile },

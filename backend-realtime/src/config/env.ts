@@ -60,3 +60,17 @@ export function getWebRtcIceServers(configuration: WebRtcEnvironment = env) {
 
   return iceServers;
 }
+
+export function getWebRtcIceServerStatus(configuration: WebRtcEnvironment = env) {
+  const urls = getWebRtcIceServers(configuration).flatMap((server) =>
+    Array.isArray(server.urls) ? server.urls : [server.urls],
+  );
+  const turnUrls = urls.filter((url) => /^turns?:/i.test(url));
+
+  return {
+    stunServerCount: urls.filter((url) => /^stun:/i.test(url)).length,
+    turnServerCount: turnUrls.length,
+    turnConfigured: turnUrls.length > 0,
+    turnSchemes: [...new Set(turnUrls.map((url) => url.toLowerCase().startsWith('turns:') ? 'turns' : 'turn'))],
+  };
+}
