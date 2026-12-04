@@ -41,7 +41,7 @@ export const openapi = {
   info: {
     title: 'TeamSpeak Study Room API',
     version: '0.1.0',
-    description: 'API REST para autenticación, perfiles, salas de estudio y mensajes persistentes. Identidad autenticada no implica cuenta activa ni perfil completo: las rutas privadas rechazan cualquier marcador accountDeletions del UID, incluso completado o bloqueado. REST valida ID tokens Firebase sin solicitar comprobación global de revocación; los errores conocidos de red o cuota de Authentication responden 503 AUTH_UNAVAILABLE. Las lecturas de autorización Firestore comparten un plazo de 5 segundos por solicitud y fallan con 503 FIRESTORE_UNAVAILABLE; ese plazo no se aplica a transacciones o escrituras. Durante el apagado se rechazan nuevas solicitudes con 503 SERVER_STOPPED. Login, renovación y logout local corresponden al Firebase Client SDK; signOut no invalida inmediatamente los ID tokens ni desconecta Socket.IO. La eliminación real aún no está implementada; DELETE solo puede registrar intenciones en pruebas explícitamente aisladas.',
+    description: 'API REST para autenticación, perfiles, salas de estudio y mensajes persistentes. Identidad autenticada no implica cuenta activa ni perfil completo: las rutas privadas rechazan cualquier marcador accountDeletions del UID, incluso completado o bloqueado. REST valida ID tokens Firebase sin solicitar comprobación global de revocación; los errores conocidos de red o cuota de Authentication responden 503 AUTH_UNAVAILABLE. Las lecturas de autorización Firestore comparten un plazo de 5 segundos por solicitud y fallan con 503 FIRESTORE_UNAVAILABLE; ese plazo no se aplica a transacciones o escrituras. Durante el apagado se rechazan nuevas solicitudes con 503 SERVER_STOPPED. Login, renovación y logout local corresponden al Firebase Client SDK; signOut no invalida inmediatamente los ID tokens ni desconecta Socket.IO. DELETE /api/users/me inicia o reanuda un flujo recuperable de eliminación; puede responder 202 mientras termina el cleanup.',
   },
   servers: [{ url: '/', description: 'Servidor actual' }],
   tags: [
@@ -133,6 +133,26 @@ export const openapi = {
         tags: ['Health'],
         summary: 'Comprueba que la API responde',
         responses: { 200: { description: 'Servicio disponible' } },
+      },
+    },
+    '/health/firestore': {
+      get: {
+        tags: ['Health'],
+        summary: 'Comprueba la conexión del API con Firestore',
+        responses: {
+          200: {
+            description: 'Firestore disponible',
+            content: { 'application/json': { schema: {
+              type: 'object', required: ['success', 'service', 'firestore'],
+              properties: {
+                success: { type: 'boolean', enum: [true] },
+                service: { type: 'string', enum: ['teamspeak-backend-api'] },
+                firestore: { type: 'string', enum: ['connected'] },
+              },
+            } } },
+          },
+          503: { description: 'FIRESTORE_UNAVAILABLE' },
+        },
       },
     },
     '/api/sprint0/demo': {

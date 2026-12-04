@@ -3,7 +3,7 @@ export const openapi = {
   info: {
     title: 'TeamSpeak Realtime Gateway',
     version: '0.1.0',
-    description: 'Health check HTTP del gateway y referencia de eventos Socket.IO/WebRTC. Eventos Socket.IO: room:join ({ roomId }) recorta y valida roomId y revalida acceso en Firestore en cada ingreso/reingreso; room:leave (); chat:send ({ text }) recorta y valida entre 1 y 2000 caracteres, usa el UID autenticado y la sala activa al recibir el evento, y emite chat:message solo a esa sala tras persistir; webrtc:offer/answer/ice-candidate/ice-restart-request, media:state y screen:state retransmiten solo en sala activa. room:joined devuelve los participantes y webrtc:config envía iceServers STUN/TURN al socket autenticado al unirse. Eventos emitidos al cliente: room:joined ({ roomId, participants }) con los UID únicos presentes, room:updated ({ roomId, name }) cuando cambia el nombre, room:participant-joined ({ userId }), room:participant-left ({ userId }), chat:message ({ messageId, authorId, text, createdAt }), room:access-revoked ({ roomId, code: "ROOM_NOT_FOUND" | "ROOM_ACCESS_DENIED" }) cuando la sala se elimina o se revoca la membresía en vivo, y error:message ({ code, message }).',
+    description: 'Health check HTTP del gateway. Los contratos de autenticación, payloads, acknowledgements y eventos Socket.IO están publicados en la extensión x-socketio-events del documento OpenAPI. La señalización WebRTC se retransmite a los sockets conectados del UID destino dentro de la sala activa.',
   },
   paths: {
     '/': {
@@ -18,5 +18,78 @@ export const openapi = {
         responses: { 200: { description: 'Servicio disponible' } },
       },
     },
+  },
+  'x-socketio-events': {
+    authentication: {
+      handshake: 'El cliente envía el Firebase ID token como auth.token; se exige cuenta activa, correo verificado y perfil completo.',
+    },
+    acknowledgement: {
+      success: { ok: true },
+      failure: { ok: false, error: { code: 'EVENT_ERROR', message: 'Descripción legible del error.' } },
+      note: 'El callback es opcional. Los errores también se emiten como error:message { code, message }.',
+    },
+    clientToServer: [
+      {
+        event: 'room:join',
+        authorization: 'Socket autenticado; revalida la membresía de sala en cada ingreso.',
+        payload: { type: 'object', required: ['roomId'], properties: { roomId: { type: 'string', minLength: 1, maxLength: 128, description: 'Se recorta; rechaza separadores / y segmentos reservados.' } } },
+        result: ['room:joined', 'webrtc:config'],
+      },
+      { event: 'room:leave', authorization: 'Socket autenticado.', payload: null },
+      {
+        event: 'chat:send',
+        authorization: 'Socket autenticado con membresía activa; persiste antes de emitir.',
+        payload: { type: 'object', required: ['text'], properties: { text: { type: 'string', minLength: 1, maxLength: 2000, description: 'Se recortan espacios exteriores.' } } },
+        result: ['chat:message'],
+      },
+      {
+        event: 'webrtc:offer',
+        authorization: 'Socket autenticado dentro de una sala activa; retransmite a todos los sockets conectados del UID destino en esa sala.',
+        payload: { type: 'object', required: ['toUserId', 'description'], properties: { toUserId: { type: 'string', minLength: 1, maxLength: 128 }, description: { type: 'object', required: ['type', 'sdp'], properties: { type: { type: 'string', enum: ['offer'] }, sdp: { type: 'string', minLength: 1, maxLength: 262144 } } } } },
+      },
+      {
+        event: 'webrtc:answer',
+        authorization: 'Igual a webrtc:offer.',
+        payload: { type: 'object', required: ['toUserId', 'description'], properties: { toUserId: { type: 'string', minLength: 1, maxLength: 128 }, description: { type: 'object', required: ['type', 'sdp'], properties: { type: { type: 'string', enum: ['answer'] }, sdp: { type: 'string', minLength: 1, maxLength: 262144 } } } } },
+      },
+      {
+        event: 'webrtc:ice-candidate',
+        authorization: 'Socket autenticado dentro de una sala activa; retransmite a todos los sockets del UID destino en esa sala.',
+        payload: { type: 'object', required: ['toUserId', 'candidate'], properties: { toUserId: { type: 'string', minLength: 1, maxLength: 128 }, candidate: { type: 'object', required: ['candidate'], properties: { candidate: { type: 'string', maxLength: 4096 }, sdpMid: { type: 'string', nullable: true, maxLength: 256 }, sdpMLineIndex: { type: 'integer', minimum: 0, nullable: true }, usernameFragment: { type: 'string', nullable: true, maxLength: 256 } } } } },
+      },
+      {
+        event: 'webrtc:ice-restart-request',
+        authorization: 'Socket autenticado dentro de una sala activa; retransmite a todos los sockets del UID destino en esa sala.',
+        payload: { type: 'object', required: ['toUserId'], properties: { toUserId: { type: 'string', minLength: 1, maxLength: 128 } }, description: 'No acepta description ni candidate.' },
+      },
+      {
+        event: 'media:state',
+        authorization: 'Socket autenticado con membresía y generación vigentes.',
+        payload: { type: 'object', required: ['microphone', 'camera'], properties: { microphone: { type: 'boolean' }, camera: { type: 'boolean' } } },
+        result: ['media:state'],
+      },
+      {
+        event: 'screen:state',
+        authorization: 'Socket autenticado con membresía y generación vigentes.',
+        payload: { type: 'object', required: ['sharing'], properties: { sharing: { type: 'boolean' } } },
+        result: ['screen:state'],
+      },
+    ],
+    serverToClient: [
+      { event: 'room:joined', payload: { type: 'object', required: ['roomId', 'participants', 'participantNames'], properties: { roomId: { type: 'string' }, participants: { type: 'array', items: { type: 'string' } }, participantNames: { type: 'object', additionalProperties: { type: 'string', nullable: true } } } } },
+      { event: 'webrtc:config', payload: { type: 'object', required: ['iceServers'], properties: { iceServers: { type: 'array', items: { type: 'object', required: ['urls'], properties: { urls: { oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] }, username: { type: 'string' }, credential: { type: 'string', description: 'Credencial TURN; no publicarla en ejemplos.' } } } } } } },
+      { event: 'room:updated', payload: { type: 'object', required: ['roomId', 'name'], properties: { roomId: { type: 'string' }, name: { type: 'string' } } } },
+      { event: 'room:participant-joined', payload: { type: 'object', required: ['userId'], properties: { userId: { type: 'string' }, authorName: { type: 'string', nullable: true } } } },
+      { event: 'room:participant-left', payload: { type: 'object', required: ['userId'], properties: { userId: { type: 'string' } } } },
+      { event: 'room:access-revoked', payload: { type: 'object', required: ['roomId', 'code'], properties: { roomId: { type: 'string' }, code: { type: 'string', enum: ['ROOM_NOT_FOUND', 'ROOM_ACCESS_DENIED'] } } } },
+      { event: 'chat:message', payload: { type: 'object', required: ['messageId', 'authorId', 'text', 'createdAt', 'authorName'], description: 'Mensaje persistido y retransmitido a la sala activa.', properties: { messageId: { type: 'string' }, authorId: { type: 'string' }, text: { type: 'string' }, createdAt: { type: 'string', format: 'date-time' }, authorName: { type: 'string', nullable: true } } } },
+      { event: 'media:state', payload: { type: 'object', required: ['fromUserId', 'payload'], properties: { fromUserId: { type: 'string' }, payload: { type: 'object', required: ['microphone', 'camera'], properties: { microphone: { type: 'boolean' }, camera: { type: 'boolean' } } } } } },
+      { event: 'screen:state', payload: { type: 'object', required: ['fromUserId', 'payload'], properties: { fromUserId: { type: 'string' }, payload: { type: 'object', required: ['sharing'], properties: { sharing: { type: 'boolean' } } } } } },
+      { event: 'error:message', payload: { type: 'object', required: ['code', 'message'], properties: { code: { type: 'string' }, message: { type: 'string' } } } },
+      { event: 'webrtc:offer', payload: { type: 'object', required: ['fromUserId', 'payload'], description: 'La señal original se envuelve con el UID autenticado del emisor.' } },
+      { event: 'webrtc:answer', payload: { type: 'object', required: ['fromUserId', 'payload'], description: 'La señal original se envuelve con el UID autenticado del emisor.' } },
+      { event: 'webrtc:ice-candidate', payload: { type: 'object', required: ['fromUserId', 'payload'], description: 'La señal original se envuelve con el UID autenticado del emisor.' } },
+      { event: 'webrtc:ice-restart-request', payload: { type: 'object', required: ['fromUserId', 'payload'], description: 'La señal original se envuelve con el UID autenticado del emisor.' } },
+    ],
   },
 } as const;
