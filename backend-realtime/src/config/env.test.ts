@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { environmentSchema, getWebRtcIceServers } from './env';
+import { environmentSchema, getWebRtcIceServerStatus, getWebRtcIceServers } from './env';
 
 describe('WebRTC ICE environment configuration', () => {
   it('uses the default STUN server when STUN and TURN are not configured', () => {
@@ -26,6 +26,19 @@ describe('WebRTC ICE environment configuration', () => {
         credential: 'temporary-credential',
       },
     ]);
+  });
+
+  it('reports whether TURN is configured without exposing its credentials or endpoint', () => {
+    const configuration = environmentSchema.parse({
+      TURN_SERVER_URL: 'turns:relay.example.test:5349?transport=tcp',
+      TURN_SERVER_USERNAME: 'private-user',
+      TURN_SERVER_CREDENTIAL: 'private-token',
+    });
+
+    const status = getWebRtcIceServerStatus(configuration);
+    expect(status).toEqual({ stunServerCount: 1, turnServerCount: 1, turnConfigured: true, turnSchemes: ['turns'] });
+    expect(JSON.stringify(status)).not.toContain('private-token');
+    expect(JSON.stringify(status)).not.toContain('relay.example.test');
   });
 
   it.each([

@@ -14,8 +14,8 @@ export const openapi = {
     },
     '/health': {
       get: {
-        summary: 'Comprueba que el gateway responde',
-        responses: { 200: { description: 'Servicio disponible' } },
+        summary: 'Comprueba el gateway y expone un resumen seguro de la configuración ICE',
+        responses: { 200: { description: 'Servicio disponible; incluye cantidad de servidores STUN/TURN y esquemas TURN, nunca hosts ni credenciales' } },
       },
     },
   },

@@ -13,6 +13,12 @@ describe('TeamSpeak realtime gateway', () => {
     const response = await request(app).get('/health');
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ success: true, status: 'ok' });
+    expect(response.body.webrtc).toEqual(expect.objectContaining({
+      stunServerCount: expect.any(Number),
+      turnServerCount: expect.any(Number),
+      turnConfigured: expect.any(Boolean),
+      turnSchemes: expect.any(Array),
+    }));
   });
 
   it('publica su contrato HTTP OpenAPI', async () => {
