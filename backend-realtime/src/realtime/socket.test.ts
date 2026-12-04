@@ -56,8 +56,8 @@ async function signalFields(sender: TestSocketClient, targetUid: string, toUserI
   };
   return { toUserId, fromSessionId: snapshot.selfSessionId, toSessionId: snapshot.sessions[targetUid], connectionId, negotiationId };
 }
-async function establishOffer(alice: TestSocketClient, bob: TestSocketClient, connectionId = 'test-connection', negotiationId = 1) {
-  const offer = { ...await signalFields(alice, 'bob', 'bob', connectionId, negotiationId), description: { type: 'offer', sdp: 'synthetic-offer' } };
+async function establishOffer(alice: TestSocketClient, bob: TestSocketClient, toUserId = 'bob', connectionId = 'test-connection', negotiationId = 1) {
+  const offer = { ...await signalFields(alice, toUserId, toUserId, connectionId, negotiationId), description: { type: 'offer', sdp: 'synthetic-offer' } };
   expect(await alice.request('webrtc:offer', offer)).toEqual({ ok: true });
   await bob.wait('webrtc:offer');
   return offer;
@@ -394,7 +394,7 @@ it.each([
   await peer.request('room:join', { roomId: 'rtc-room' });
   await outsider.request('room:join', { roomId: 'other-room' });
 
-  if (event === 'webrtc:answer') await establishOffer(sender, peer);
+  if (event === 'webrtc:answer' || event === 'webrtc:ice-candidate') await establishOffer(sender, peer);
   const from = event === 'webrtc:answer' ? peer : sender;
   const target = event === 'webrtc:answer' ? sender : peer;
   const fromUid = event === 'webrtc:answer' ? 'bob' : 'alice';
@@ -526,7 +526,9 @@ it('BUG-009: live states and tab departure retain the remaining camera without a
   );
   const beforeLeave = observer.received.length;
   expect(await microphoneTab.request('room:leave')).toEqual({ ok: true });
-  expect(observer.received.slice(beforeLeave).filter(([event]) => event === 'media:state')).toEqual([]);
+  expect(observer.received.slice(beforeLeave).filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  ]);
   expect(observer.received.slice(beforeLeave).some(([event]) => event === 'room:participant-left')).toBe(false);
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'tab-departure' })).toEqual({ ok: true });
@@ -545,7 +547,9 @@ it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departin
   const beforeDeparture = observer.received.length;
   if (departure === 'disconnect') await screenTab.close();
   else expect(await screenTab.request('room:join', { roomId: 'other-room' })).toEqual({ ok: true });
-  expect(observer.received.slice(beforeDeparture).filter(([event]) => event === 'screen:state')).toEqual([]);
+  expect(observer.received.slice(beforeDeparture).filter(([event]) => event === 'screen:state')).toEqual([
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: false } }],
+  ]);
   expect(observer.received.slice(beforeDeparture).some(([event]) => event === 'room:participant-left')).toBe(false);
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
@@ -931,7 +935,7 @@ it('keeps signaling available to remaining peers after a participant leaves and 
 
   await bob.request('room:leave');
   expect(await alice.wait('room:participant-left')).toEqual({ userId: 'bob' });
-  const offer = await establishOffer(alice, carol, 'remaining-peer-connection');
+  const offer = await establishOffer(alice, carol, 'carol', 'remaining-peer-connection');
   const payload = {
     ...await signalFields(alice, 'carol', 'carol', offer.connectionId, offer.negotiationId),
     candidate: { candidate: 'candidate:remaining-peers' },
