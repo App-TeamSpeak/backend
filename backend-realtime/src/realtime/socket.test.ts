@@ -95,9 +95,9 @@ it('prevents a concurrent authorization from continuing after another detects th
     mocks.requireActiveAccount.mockImplementationOnce(() => { resolve(); return new Promise<void>((done) => { release = done; }); });
   });
   value.send('chat:send', { text: 'racing' }); await started;
-  expect(await value.request('media:state', {})).toEqual({ ok: true });
+  expect(await value.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true });
   mocks.requireActiveAccount.mockRejectedValueOnce(new AccountAuthorizationError('ACCOUNT_UNAVAILABLE'));
-  value.send('screen:state', {}); await value.wait('disconnect'); release();
+  value.send('screen:state', { sharing: false }); await value.wait('disconnect'); release();
   await new Promise<void>((resolve) => setImmediate(resolve));
   expect(value.received.some(([event]) => event === 'chat:message')).toBe(false);
 });
@@ -118,6 +118,212 @@ it('moves between rooms and cleans membership on disconnect without authorizatio
   await observer.close();
   await vi.waitFor(() => expect(io.sockets.adapter.rooms.has('second')).toBe(false));
 });
+
+it('BUG-007: a valid leave prevents an earlier pending join from restoring membership', async () => {
+  const alice = await connected('alice');
+  const observer = await connected('observer');
+  const authorization = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(authorization.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const pendingJoin = alice.request('room:join', { roomId: 'race-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:leave')).toEqual({ ok: true });
+  authorization.resolve();
+  expect(await pendingJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await observer.request('room:join', { roomId: 'race-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['observer'] });
+  expect(alice.received.some(([event]) => event === 'room:joined')).toBe(false);
+});
+
+it('BUG-007: join then leave remain ordered when their authorizations finish in receipt order', async () => {
+  const alice = await connected('alice');
+  const authorizations = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(authorizations[0].promise).mockReturnValueOnce(authorizations[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const joining = alice.request('room:join', { roomId: 'race-room' });
+  const leaving = alice.request('room:leave');
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  authorizations[0].resolve();
+  expect(await joining).toEqual({ ok: true });
+  authorizations[1].resolve();
+  expect(await leaving).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'race-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['observer'] });
+});
+
+it('BUG-007: an older leave cannot remove a newer valid room switch', async () => {
+  const alice = await connected('alice');
+  expect(await alice.request('room:join', { roomId: 'first-room' })).toEqual({ ok: true });
+  const delayedLeave = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedLeave.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const leaving = alice.request('room:leave');
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:join', { roomId: 'second-room' })).toEqual({ ok: true });
+  delayedLeave.resolve();
+  expect(await leaving).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'second-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+});
+
+it('BUG-007: a new join after valid leave succeeds while an older join is still pending', async () => {
+  const alice = await connected('alice');
+  const delayedJoin = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedJoin.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const staleJoin = alice.request('room:join', { roomId: 'old-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:leave')).toEqual({ ok: true });
+  expect(await alice.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  delayedJoin.resolve();
+  expect(await staleJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+});
+
+it('BUG-007: a rejected leave does not cancel an earlier valid join', async () => {
+  const alice = await connected('alice');
+  const delayedJoin = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedJoin.promise)
+    .mockRejectedValueOnce(new Error('authorization unavailable'));
+  mocks.startAccountAuthorization.mockClear();
+  const joining = alice.request('room:join', { roomId: 'valid-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:leave')).toMatchObject({ ok: false, error: { code: 'AUTHORIZATION_UNAVAILABLE' } });
+  delayedJoin.resolve();
+  expect(await joining).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'valid-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+});
+
+it('BUG-007: revocation invalidates an earlier pending room switch', async () => {
+  let revoke!: (code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => void;
+  mocks.watchRoomAccess.mockImplementation((_roomId, uid, onRevoked) => {
+    if (uid === 'alice') revoke = onRevoked;
+    return vi.fn();
+  });
+  const alice = await connected('alice');
+  expect(await alice.request('room:join', { roomId: 'old-room' })).toEqual({ ok: true });
+  const delayedJoin = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedJoin.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const switching = alice.request('room:join', { roomId: 'new-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  revoke('ROOM_ACCESS_DENIED');
+  await alice.wait('room:access-revoked');
+  delayedJoin.resolve();
+  expect(await switching).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['observer'] });
+});
+
+it('BUG-007: a timed-out join cannot restore membership after leave and late SDK settlement', async () => {
+  const alice = await connected('alice');
+  const raw = deferred();
+  const set = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+    set(callback, ms === 5000 ? 10 : ms, ...args)) as typeof setTimeout);
+  mocks.startAccountAuthorization.mockImplementationOnce(() => ({
+    authorized: withAuthorizationTimeout(() => raw.promise),
+    settled: raw.promise.then(() => undefined, () => undefined),
+  }));
+  const joining = alice.request('room:join', { roomId: 'timeout-room' });
+  expect(await alice.request('room:leave')).toEqual({ ok: true });
+  expect(await joining).toMatchObject({ ok: false, error: { code: 'AUTHORIZATION_UNAVAILABLE' } });
+  raw.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'timeout-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['observer'] });
+});
+
+it('BUG-007: a rejected newer room switch does not invalidate an earlier authorized join', async () => {
+  const alice = await connected('alice');
+  const delayedJoin = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedJoin.promise);
+  mocks.ensureRoomAccessible.mockImplementation(async (roomId) => {
+    if (roomId === 'denied-room') throw new RoomChatError('ROOM_ACCESS_DENIED');
+  });
+  mocks.startAccountAuthorization.mockClear();
+  const earlier = alice.request('room:join', { roomId: 'allowed-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:join', { roomId: 'denied-room' }))
+    .toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  delayedJoin.resolve();
+  expect(await earlier).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'allowed-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+});
+
+it('BUG-007: pending transitions retain the two-authorization admission limit', async () => {
+  const alice = await connected('alice');
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const joining = alice.request('room:join', { roomId: 'limited-room' });
+  const leaving = alice.request('room:leave');
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  expect(await alice.request('room:join', { roomId: 'busy-room' }))
+    .toMatchObject({ ok: false, error: { code: 'AUTHORIZATION_BUSY' } });
+  expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2);
+  reads[1].resolve();
+  expect(await leaving).toEqual({ ok: true });
+  reads[0].resolve();
+  expect(await joining).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await alice.request('room:join', { roomId: 'later-room' })).toEqual({ ok: true });
+});
+
+it('BUG-007: concurrent repeated joins to the same room remain idempotent', async () => {
+  const alice = await connected('alice');
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const first = alice.request('room:join', { roomId: 'same-room' });
+  const second = alice.request('room:join', { roomId: 'same-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  reads[1].resolve();
+  expect(await second).toEqual({ ok: true });
+  reads[0].resolve();
+  expect(await first).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'same-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+  expect(observer.received.filter(([event, value]) => event === 'room:participant-joined'
+    && (value as { userId: string }).userId === 'alice')).toHaveLength(0);
+});
+
+it('BUG-007: an earlier pending join cannot replace a later valid room switch', async () => {
+  const alice = await connected('alice');
+  const delayedJoin = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(delayedJoin.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const oldJoin = alice.request('room:join', { roomId: 'old-room' });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
+  expect(await alice.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  delayedJoin.resolve();
+  expect(await oldJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
+    .toMatchObject({ participants: ['alice', 'observer'] });
+  expect(io.sockets.adapter.rooms.has('old-room')).toBe(false);
+});
+
 it.each([null, undefined, 12, 'text', [], {}, { roomId: 2 }, { roomId: ' ' }])('handles invalid room payload %j', async (payload) => {
   const value = await connected();
   expect(await value.request('room:join', payload)).toMatchObject({ ok: false, error: { code: 'ROOM_ID_REQUIRED' } });
@@ -131,7 +337,10 @@ it.each([null, undefined, 12, 'text', [], {}, { text: 2 }, { text: ' ' }, { text
 it.each(events.slice(3))('relays authorized %s with the verified UID', async (event) => {
   const value = await connected(); const observer = await connected('observer');
   await value.request('room:join', { roomId: 'room' }); await observer.request('room:join', { roomId: 'room' });
-  expect(await value.request(event, { uid: 'forged', fixture: true })).toEqual({ ok: true });
+  const signal = event === 'webrtc:offer' ? { description: { type: 'offer', sdp: 'test sdp' } }
+    : event === 'webrtc:answer' ? { description: { type: 'answer', sdp: 'test sdp' } }
+      : event === 'webrtc:ice-candidate' ? { candidate: { candidate: 'candidate:1' } } : {};
+  expect(await value.request(event, { ...signal, toUserId: 'observer', uid: 'forged', fixture: true, microphone: true, camera: false, sharing: true })).toEqual({ ok: true });
   expect(await observer.wait(event)).toMatchObject({ fromUserId: 'user', payload: { fixture: true } });
 });
 
@@ -153,9 +362,9 @@ it('sends ICE configuration only to the joining socket, including on a repeated 
 });
 
 it.each([
-  ['webrtc:offer', { description: { type: 'offer', sdp: 'offer-sdp' }, fromUserId: 'spoofed' }],
-  ['webrtc:answer', { description: { type: 'answer', sdp: 'answer-sdp' }, fromUserId: 'spoofed' }],
-  ['webrtc:ice-candidate', { candidate: 'candidate:1', fromUserId: 'spoofed' }],
+  ['webrtc:offer', { toUserId: 'peer', description: { type: 'offer', sdp: 'offer-sdp' }, fromUserId: 'spoofed' }],
+  ['webrtc:answer', { toUserId: 'peer', description: { type: 'answer', sdp: 'answer-sdp' }, fromUserId: 'spoofed' }],
+  ['webrtc:ice-candidate', { toUserId: 'peer', candidate: { candidate: 'candidate:1' }, fromUserId: 'spoofed' }],
 ] as const)('relays %s unchanged to room peers only', async (event, payload) => {
   const sender = await connected('sender'); const peer = await connected('peer'); const outsider = await connected('outsider');
   await sender.request('room:join', { roomId: 'rtc-room' });
@@ -175,11 +384,11 @@ it('supports an offer and answer signal exchange between two authenticated peers
   await alice.request('room:join', { roomId: 'offer-answer-room' });
   await bob.request('room:join', { roomId: 'offer-answer-room' });
 
-  const offer = { description: { type: 'offer', sdp: 'synthetic-offer' } };
+  const offer = { toUserId: 'bob', description: { type: 'offer', sdp: 'synthetic-offer' } };
   expect(await alice.request('webrtc:offer', offer)).toEqual({ ok: true });
   expect(await bob.wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload: offer });
 
-  const answer = { description: { type: 'answer', sdp: 'synthetic-answer' } };
+  const answer = { toUserId: 'alice', description: { type: 'answer', sdp: 'synthetic-answer' } };
   expect(await bob.request('webrtc:answer', answer)).toEqual({ ok: true });
   expect(await alice.wait('webrtc:answer')).toEqual({ fromUserId: 'bob', payload: answer });
 });
@@ -213,19 +422,481 @@ it('relays an ICE candidate burst without per-candidate account reads', async ()
   expect(mocks.startAccountAuthorization).not.toHaveBeenCalled();
 });
 
-it('fans signaling out to the other three authenticated participants in a four-socket room', async () => {
+it('routes each signaling message only to its intended participant', async () => {
   const participants = await Promise.all(['alice', 'bob', 'carol', 'david'].map((uid) => connected(uid)));
   for (const participant of participants) await participant.request('room:join', { roomId: 'four-socket-room' });
 
-  const payload = { description: { type: 'offer', sdp: 'synthetic-sdp' } };
+  const payload = { toUserId: 'bob', description: { type: 'offer', sdp: 'synthetic-sdp' } };
   expect(await participants[0].request('webrtc:offer', payload)).toEqual({ ok: true });
-  for (const receiver of participants.slice(1)) {
-    expect(await receiver.wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload });
-  }
+  expect(await participants[1].wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload });
 
   expect(participants[0].received.filter(([event]) => event === 'webrtc:offer')).toHaveLength(0);
   expect(participants.slice(1).flatMap((participant) => participant.received)
-    .filter(([event]) => event === 'webrtc:offer')).toHaveLength(3);
+    .filter(([event]) => event === 'webrtc:offer')).toHaveLength(1);
+});
+
+it('sends current camera and screen state to a participant who joins late', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'media-snapshot' });
+  expect(await alice.request('media:state', { microphone: true, camera: true })).toEqual({ ok: true });
+  expect(await alice.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  const bob = await connected('bob');
+  await bob.request('room:join', { roomId: 'media-snapshot' });
+  expect(await bob.wait('media:state')).toEqual({ fromUserId: 'alice', payload: { microphone: true, camera: true } });
+  expect(await bob.wait('screen:state')).toEqual({ fromUserId: 'alice', payload: { sharing: true } });
+});
+
+it('BUG-009: snapshots the active second tab of one UID without duplicating the participant', async () => {
+  const first = await connected('alice');
+  const second = await connected('alice');
+  expect(await first.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
+  expect(await second.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
+  expect(await second.request('media:state', { microphone: true, camera: true })).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
+  const joined = await observer.wait('room:joined');
+  expect(joined.participants.filter((uid: string) => uid === 'alice')).toHaveLength(1);
+  expect(observer.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
+  ]);
+});
+
+it.each([false, true])('BUG-009: snapshot aggregates independent media across tab order %s', async (reverseOrder) => {
+  const cameraTab = await connected('alice');
+  const screenTab = await connected('alice');
+  const tabs = reverseOrder ? [screenTab, cameraTab] : [cameraTab, screenTab];
+  for (const tab of tabs) expect(await tab.request('room:join', { roomId: 'split-media' })).toEqual({ ok: true });
+  expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  expect(await cameraTab.request('screen:state', { sharing: false })).toEqual({ ok: true });
+  expect(await screenTab.request('media:state', { microphone: true, camera: false })).toEqual({ ok: true });
+  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  const observer = await connected('observer');
+  expect(await observer.request('room:join', { roomId: 'split-media' })).toEqual({ ok: true });
+  const joined = await observer.wait('room:joined');
+  expect(joined.participants.filter((uid: string) => uid === 'alice')).toHaveLength(1);
+  expect(observer.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
+  ]);
+});
+
+it('BUG-009: live states and tab departure retain the remaining camera without a ghost microphone', async () => {
+  const cameraTab = await connected('alice');
+  const microphoneTab = await connected('alice');
+  const observer = await connected('observer');
+  for (const tab of [cameraTab, microphoneTab, observer]) {
+    expect(await tab.request('room:join', { roomId: 'tab-departure' })).toEqual({ ok: true });
+  }
+  expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  expect(await microphoneTab.request('media:state', { microphone: true, camera: false })).toEqual({ ok: true });
+  await vi.waitFor(() => expect(observer.received.filter(([event]) => event === 'media:state').at(-1)).toEqual(
+    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
+  ));
+  const beforeLeave = observer.received.length;
+  expect(await microphoneTab.request('room:leave')).toEqual({ ok: true });
+  await vi.waitFor(() => expect(observer.received.slice(beforeLeave).filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  ]));
+  expect(observer.received.slice(beforeLeave).some(([event]) => event === 'room:participant-left')).toBe(false);
+  const late = await connected('late');
+  expect(await late.request('room:join', { roomId: 'tab-departure' })).toEqual({ ok: true });
+  expect(await late.wait('media:state')).toEqual({ fromUserId: 'alice', payload: { microphone: false, camera: true } });
+});
+
+it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departing tab state', async (departure) => {
+  const cameraTab = await connected('alice');
+  const screenTab = await connected('alice');
+  const observer = await connected('observer');
+  for (const tab of [cameraTab, screenTab, observer]) {
+    expect(await tab.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
+  }
+  expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  const beforeDeparture = observer.received.length;
+  if (departure === 'disconnect') await screenTab.close();
+  else expect(await screenTab.request('room:join', { roomId: 'other-room' })).toEqual({ ok: true });
+  await vi.waitFor(() => expect(observer.received.slice(beforeDeparture).filter(([event]) => event === 'screen:state')).toEqual([
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: false } }],
+  ]));
+  expect(observer.received.slice(beforeDeparture).some(([event]) => event === 'room:participant-left')).toBe(false);
+  const late = await connected('late');
+  expect(await late.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  ]);
+  if (departure === 'switch') {
+    const otherObserver = await connected('other-observer');
+    expect(await otherObserver.request('room:join', { roomId: 'other-room' })).toEqual({ ok: true });
+    expect(otherObserver.received.some(([event]) => event === 'media:state' || event === 'screen:state')).toBe(false);
+  }
+});
+
+it('BUG-009: revoking one socket preserves the other socket and rejects stale media', async () => {
+  const revocations: Array<(code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => void> = [];
+  mocks.watchRoomAccess.mockImplementation((_roomId, uid, onRevoked) => {
+    if (uid === 'alice') revocations.push(onRevoked);
+    return vi.fn();
+  });
+  const cameraTab = await connected('alice');
+  const screenTab = await connected('alice');
+  const observer = await connected('observer');
+  for (const tab of [cameraTab, screenTab, observer]) {
+    expect(await tab.request('room:join', { roomId: 'partial-revoke' })).toEqual({ ok: true });
+  }
+  expect(revocations).toHaveLength(2);
+  expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  const beforeRevoke = observer.received.length;
+  revocations[1]('ROOM_ACCESS_DENIED');
+  await screenTab.wait('room:access-revoked');
+  await vi.waitFor(() => expect(observer.received.slice(beforeRevoke).filter(([event]) => event === 'screen:state')).toEqual([
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: false } }],
+  ]));
+  expect(observer.received.slice(beforeRevoke).some(([event]) => event === 'room:participant-left')).toBe(false);
+  expect(await screenTab.request('screen:state', { sharing: true })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const late = await connected('late');
+  expect(await late.request('room:join', { roomId: 'partial-revoke' })).toEqual({ ok: true });
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  ]);
+});
+
+it('BUG-009: all 64 two-tab boolean states converge by media kind', async () => {
+  const first = await connected('alice');
+  const second = await connected('alice');
+  const observer = await connected('observer');
+  for (const tab of [first, second, observer]) {
+    expect(await tab.request('room:join', { roomId: 'media-truth-table' })).toEqual({ ok: true });
+  }
+  for (let mask = 0; mask < 64; mask++) {
+    const firstMedia = { microphone: Boolean(mask & 1), camera: Boolean(mask & 2) };
+    const secondMedia = { microphone: Boolean(mask & 8), camera: Boolean(mask & 16) };
+    expect(await first.request('media:state', firstMedia)).toEqual({ ok: true });
+    expect(await second.request('media:state', secondMedia)).toEqual({ ok: true });
+    expect(await first.request('screen:state', { sharing: Boolean(mask & 4) })).toEqual({ ok: true });
+    expect(await second.request('screen:state', { sharing: Boolean(mask & 32) })).toEqual({ ok: true });
+    await vi.waitFor(() => {
+      expect(observer.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toEqual({
+        fromUserId: 'alice', payload: {
+          microphone: firstMedia.microphone || secondMedia.microphone,
+          camera: firstMedia.camera || secondMedia.camera,
+        },
+      });
+      expect(observer.received.filter(([event]) => event === 'screen:state').at(-1)?.[1]).toEqual({
+        fromUserId: 'alice', payload: { sharing: Boolean(mask & 4) || Boolean(mask & 32) },
+      });
+    });
+  }
+});
+
+
+it('keeps the last received media state when authorizations finish out of order', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob');
+  await alice.request('room:join', { roomId: 'ordered-media' });
+  await bob.request('room:join', { roomId: 'ordered-media' });
+  const first = deferred(); const second = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const on = alice.request('media:state', { microphone: true, camera: true });
+  const off = alice.request('media:state', { microphone: false, camera: false });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  second.resolve(); expect(await off).toEqual({ ok: true });
+  first.resolve(); expect(await on).toEqual({ ok: true });
+  const carol = await connected('carol');
+  await carol.request('room:join', { roomId: 'ordered-media' });
+  expect(carol.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: false } }],
+  ]);
+  expect(bob.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: false } }],
+  ]);
+});
+
+const mediaValues = [false, true].flatMap((microphone) => [false, true].map((camera) => ({ microphone, camera })));
+const completionOrders = ['received', 'reversed'] as const;
+const mediaOrderCases = mediaValues.flatMap((first) => mediaValues.flatMap((second) =>
+  completionOrders.map((order) => [first, second, order] as const)));
+it.each(mediaOrderCases)('converges media %j then %j with %s authorization order', async (first, second, order) => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'media-order' });
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const requests = [alice.request('media:state', first), alice.request('media:state', second)];
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  const indexes = order === 'received' ? [0, 1] : [1, 0];
+  for (const index of indexes) {
+    reads[index].resolve();
+    expect(await requests[index]).toEqual({ ok: true });
+  }
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'media-order' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: second }],
+  ]);
+});
+
+it.each([false, true].flatMap((first) => [false, true].flatMap((second) =>
+  completionOrders.map((order) => [first, second, order] as const))))
+('converges screen %s then %s with %s authorization order', async (first, second, order) => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'screen-order' });
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const requests = [alice.request('screen:state', { sharing: first }), alice.request('screen:state', { sharing: second })];
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  const indexes = order === 'received' ? [0, 1] : [1, 0];
+  for (const index of indexes) {
+    reads[index].resolve();
+    expect(await requests[index]).toEqual({ ok: true });
+  }
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'screen-order' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'screen:state')).toEqual([
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: second } }],
+  ]);
+});
+
+it.each(['invalid payload', 'authorization failure'] as const)
+('lets an older authorized media update apply after a newer %s', async (failure) => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'rejected-order' });
+  const first = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(first.promise);
+  if (failure === 'authorization failure') {
+    mocks.requireActiveAccount.mockRejectedValueOnce(new AccountAuthorizationError('AUTHORIZATION_UNAVAILABLE'));
+  }
+  mocks.startAccountAuthorization.mockClear();
+  const valid = alice.request('media:state', { microphone: true, camera: false });
+  const rejected = alice.request('media:state', failure === 'invalid payload'
+    ? { microphone: 'invalid', camera: true } : { microphone: false, camera: true });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  expect(await rejected).toMatchObject({ ok: false, error: { code: failure === 'invalid payload' ? 'EVENT_FAILED' : 'AUTHORIZATION_UNAVAILABLE' } });
+  first.resolve(); expect(await valid).toEqual({ ok: true });
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'rejected-order' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
+  ]);
+});
+
+it('keeps an older valid update after a newer authorization timeout', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'timeout-order' });
+  const first = deferred(); const sdkRead = deferred();
+  const set = globalThis.setTimeout;
+  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) =>
+    set(callback, ms === 5000 ? 10 : ms, ...args)) as typeof setTimeout);
+  mocks.startAccountAuthorization
+    .mockImplementationOnce(() => ({ authorized: first.promise, settled: first.promise }))
+    .mockImplementationOnce(() => ({
+      authorized: withAuthorizationTimeout(() => sdkRead.promise),
+      settled: sdkRead.promise,
+    }));
+  const valid = alice.request('screen:state', { sharing: true });
+  const timedOut = alice.request('screen:state', { sharing: false });
+  expect(await timedOut).toMatchObject({ ok: false, error: { code: 'AUTHORIZATION_UNAVAILABLE' } });
+  first.resolve(); expect(await valid).toEqual({ ok: true });
+  sdkRead.resolve();
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'timeout-order' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'screen:state')).toEqual([
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
+  ]);
+});
+
+it('keeps media and screen independent when their authorizations finish in reverse order', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'independent-order' });
+  const first = deferred(); const second = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  const media = alice.request('media:state', { microphone: true, camera: false });
+  const screen = alice.request('screen:state', { sharing: true });
+  second.resolve(); expect(await screen).toEqual({ ok: true });
+  first.resolve(); expect(await media).toEqual({ ok: true });
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'independent-order' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
+    ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
+  ]);
+});
+
+it('does not let an old generation replace a newer authorized media update', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'room-a' });
+  const oldRead = deferred();
+  mocks.requireActiveAccount.mockReturnValueOnce(oldRead.promise);
+  mocks.startAccountAuthorization.mockClear();
+  const old = alice.request('media:state', { microphone: true, camera: true });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(1));
+  await alice.request('room:join', { roomId: 'room-b' });
+  expect(await alice.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  oldRead.resolve();
+  expect(await old).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'room-b' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  ]);
+});
+
+it('rejects both pending media types after room access is revoked', async () => {
+  let revoke!: (code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => void;
+  mocks.watchRoomAccess.mockImplementation((_roomId, uid, onRevoked) => {
+    if (uid === 'alice') revoke = onRevoked;
+    return vi.fn();
+  });
+  const alice = await connected('alice'); const observer = await connected('observer');
+  await alice.request('room:join', { roomId: 'revoked-order' });
+  await observer.request('room:join', { roomId: 'revoked-order' });
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  const media = alice.request('media:state', { microphone: true, camera: true });
+  const screen = alice.request('screen:state', { sharing: true });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  revoke('ROOM_ACCESS_DENIED');
+  await alice.wait('room:access-revoked');
+  reads[1].resolve(); reads[0].resolve();
+  for (const request of [media, screen]) {
+    expect(await request).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  }
+  await observer.request('room:join', { roomId: 'revoked-order' });
+  expect(observer.received.some(([event]) => event === 'media:state' || event === 'screen:state')).toBe(false);
+});
+
+it('discards pending media and screen updates when their socket disconnects', async () => {
+  const alice = await connected('alice'); const observer = await connected('observer');
+  await alice.request('room:join', { roomId: 'disconnect-order' });
+  await observer.request('room:join', { roomId: 'disconnect-order' });
+  const reads = [deferred(), deferred()];
+  mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
+  mocks.startAccountAuthorization.mockClear();
+  alice.send('media:state', { microphone: true, camera: true });
+  alice.send('screen:state', { sharing: true });
+  await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
+  const serverSocket = [...io.sockets.sockets.values()].find((socket) => socket.data.user?.uid === 'alice');
+  expect(serverSocket).toBeDefined();
+  const disconnected = new Promise<void>((resolve) => serverSocket!.once('disconnect', () => resolve()));
+  await alice.close(); await disconnected;
+  reads[1].resolve(); reads[0].resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await observer.request('room:join', { roomId: 'disconnect-order' });
+  expect(observer.received.some(([event]) => event === 'media:state' || event === 'screen:state')).toBe(false);
+});
+
+it('does not snapshot media from a previous room membership', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'old-room' });
+  expect(await alice.request('media:state', { microphone: true, camera: true })).toEqual({ ok: true });
+  expect(await alice.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  expect(await alice.request('room:leave')).toEqual({ ok: true });
+  expect(await alice.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+
+  const bob = await connected('bob');
+  expect(await bob.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
+  await bob.wait('room:joined');
+  expect(bob.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([]);
+});
+
+it('keeps media on an idempotent join and clears it on a direct room switch', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'room-a' });
+  await alice.request('media:state', { microphone: true, camera: false });
+  await alice.request('screen:state', { sharing: true });
+  expect(await alice.request('room:join', { roomId: 'room-a' })).toEqual({ ok: true });
+  const first = await connected('first');
+  await first.request('room:join', { roomId: 'room-a' });
+  await first.wait('room:joined');
+  expect(first.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
+    .toEqual([
+      ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
+      ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
+    ]);
+
+  expect(await alice.request('room:join', { roomId: 'room-b' })).toEqual({ ok: true });
+  const second = await connected('second');
+  await second.request('room:join', { roomId: 'room-b' });
+  await second.wait('room:joined');
+  expect(second.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([]);
+  expect(await alice.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  const third = await connected('third');
+  await third.request('room:join', { roomId: 'room-b' });
+  await third.wait('room:joined');
+  expect(third.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
+    .toContainEqual(['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }]);
+  expect(third.received.some(([event]) => event === 'screen:state')).toBe(false);
+});
+
+it('clears revoked media without dropping a healthy participant snapshot', async () => {
+  let revoke!: (code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => void;
+  mocks.watchRoomAccess.mockImplementation((_roomId, uid, onRevoked) => {
+    if (uid === 'alice') revoke = onRevoked;
+    return vi.fn();
+  });
+  const alice = await connected('alice'); const healthy = await connected('healthy');
+  await alice.request('room:join', { roomId: 'room-a' });
+  await healthy.request('room:join', { roomId: 'room-a' });
+  await alice.request('media:state', { microphone: true, camera: true });
+  await alice.request('screen:state', { sharing: true });
+  await healthy.request('media:state', { microphone: true, camera: false });
+  revoke('ROOM_ACCESS_DENIED');
+  await alice.wait('room:access-revoked');
+  expect(await alice.request('room:join', { roomId: 'room-a' })).toEqual({ ok: true });
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'room-a' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
+    .toEqual([['media:state', { fromUserId: 'healthy', payload: { microphone: true, camera: false } }]]);
+});
+
+it.each([
+  ['media:state', { microphone: true, camera: true }],
+  ['screen:state', { sharing: true }],
+] as const)('rejects pending %s from an older membership', async (event, payload) => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'room-a' });
+  let release!: () => void;
+  let started!: () => void;
+  const inAuthorization = new Promise<void>((resolve) => { started = resolve; });
+  mocks.requireActiveAccount.mockImplementationOnce(() => {
+    started();
+    return new Promise<void>((resolve) => { release = resolve; });
+  });
+  const pending = alice.request(event, payload);
+  await inAuthorization;
+  expect(await alice.request('room:join', { roomId: 'room-b' })).toEqual({ ok: true });
+  release();
+  expect(await pending).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  const late = await connected('late');
+  await late.request('room:join', { roomId: 'room-b' });
+  await late.wait('room:joined');
+  expect(late.received.filter(([name]) => name === 'media:state' || name === 'screen:state')).toEqual([]);
+});
+
+it('rejects signaling without an active destination and validates media state payloads', async () => {
+  const alice = await connected('alice'); const bob = await connected('bob');
+  await alice.request('room:join', { roomId: 'validated-signals' });
+  await bob.request('room:join', { roomId: 'validated-signals' });
+  expect(await alice.request('webrtc:offer', { description: { type: 'offer', sdp: 'missing target' } }))
+    .toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
+  expect(await alice.request('webrtc:offer', { toUserId: 'bob', description: { type: 'answer', sdp: 'wrong type' } }))
+    .toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
+  expect(await alice.request('webrtc:ice-candidate', { toUserId: 'bob', candidate: { candidate: 'x'.repeat(4097) } }))
+    .toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
+  expect(await alice.request('media:state', { camera: true }))
+    .toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
+  expect(await alice.request('screen:state', { sharing: 'true' }))
+    .toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
+  expect(bob.received.some(([event]) => event === 'webrtc:offer' || event === 'media:state' || event === 'screen:state')).toBe(false);
 });
 
 it('keeps signaling available to remaining peers after a participant leaves and reconnects', async () => {
@@ -234,7 +905,7 @@ it('keeps signaling available to remaining peers after a participant leaves and 
 
   await bob.request('room:leave');
   expect(await alice.wait('room:participant-left')).toEqual({ userId: 'bob' });
-  const payload = { candidate: 'candidate:remaining-peers' };
+  const payload = { toUserId: 'carol', candidate: { candidate: 'candidate:remaining-peers' } };
   expect(await alice.request('webrtc:ice-candidate', payload)).toEqual({ ok: true });
   expect(await carol.wait('webrtc:ice-candidate')).toEqual({ fromUserId: 'alice', payload });
 
@@ -296,15 +967,17 @@ it('caps a real 1000-event burst at two reads, rejects 998 acknowledgements and 
   expect(mocks.startAccountAuthorization.mock.calls.filter(([uid]) => uid === 'user')).toHaveLength(2);
 });
 it('frees one position on actual success and releases failures without executing their handlers', async () => {
-  const actor = await connected(); const first = deferred(); const second = deferred();
+  const actor = await connected(); await actor.request('room:join', { roomId: 'capacity' });
+  mocks.startAccountAuthorization.mockClear();
+  const first = deferred(); const second = deferred();
   mocks.requireActiveAccount.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
-  const a = actor.request('media:state', {}); const b = actor.request('screen:state', {});
+  const a = actor.request('media:state', { microphone: false, camera: false }); const b = actor.request('screen:state', { sharing: false });
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
   expect(await actor.request('chat:send', {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   first.resolve(); expect(await a).toEqual({ ok: true });
-  expect(await actor.request('media:state', {})).toEqual({ ok: true });
+  expect(await actor.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true });
   second.reject(new Error('PRIVATE')); expect(await b).toMatchObject({ error: { code: 'AUTHORIZATION_UNAVAILABLE' } });
-  expect(await actor.request('screen:state', {})).toEqual({ ok: true });
+  expect(await actor.request('screen:state', { sharing: false })).toEqual({ ok: true });
 });
 it('retains capacity after timeout until SDK settlement, and a late resolution never runs its old handler', async () => {
   const actor = await connected(); await actor.request('room:join', { roomId: 'timeout' });
@@ -318,26 +991,30 @@ it('retains capacity after timeout until SDK settlement, and a late resolution n
   });
   const results = await Promise.all([actor.request('chat:send', { text: 'late' }), actor.request('chat:send', { text: 'late' })]);
   expect(results.every((result) => result.error.code === 'AUTHORIZATION_UNAVAILABLE')).toBe(true);
-  for (let n = 0; n < 20; n++) expect(await actor.request('media:state', {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  for (let n = 0; n < 20; n++) expect(await actor.request('media:state', { microphone: false, camera: false })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   expect(index).toBe(2);
   raw[0].resolve(); raw[1].reject(new Error('late SDK failure'));
   await new Promise<void>((resolve) => setImmediate(resolve));
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: Promise.resolve(), settled: Promise.resolve() }));
-  expect(await actor.request('screen:state', {})).toEqual({ ok: true });
+  expect(await actor.request('screen:state', { sharing: false })).toEqual({ ok: true });
   expect(actor.received.filter(([event]) => event === 'chat:message')).toHaveLength(0);
 });
 it('keeps WebRTC signaling outside the per-event authorization admission gate', async () => {
   const actor = await connected(); await actor.request('room:join', { roomId: 'signal-burst' });
+  const peer = await connected('peer'); await peer.request('room:join', { roomId: 'signal-burst' });
   mocks.startAccountAuthorization.mockClear();
   const reads = [deferred(), deferred()];
   mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
-  const admitted = [actor.request('media:state', {}), actor.request('screen:state', {})];
+  const admitted = [actor.request('media:state', { microphone: false, camera: false }), actor.request('screen:state', { sharing: false })];
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2));
   for (const event of events.filter((name) => !name.startsWith('webrtc:'))) {
     expect(await actor.request(event, {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   }
   for (const event of events.filter((name) => name.startsWith('webrtc:'))) {
-    expect(await actor.request(event, { toUserId: 'peer', description: { type: 'offer', sdp: 'sdp' }, candidate: { candidate: 'candidate:1' } }))
+    const signal = event === 'webrtc:offer' ? { description: { type: 'offer', sdp: 'sdp' } }
+      : event === 'webrtc:answer' ? { description: { type: 'answer', sdp: 'sdp' } }
+        : event === 'webrtc:ice-candidate' ? { candidate: { candidate: 'candidate:1' } } : {};
+    expect(await actor.request(event, { toUserId: 'peer', ...signal }))
       .toEqual({ ok: true });
   }
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2);
@@ -353,21 +1030,23 @@ it('disconnects without resetting pending read capacity and discards late result
   await actor.close(); await disconnected; expect(io.sockets.adapter.rooms.has('disconnect')).toBe(false);
   read.resolve(); await new Promise<void>((resolve) => setImmediate(resolve));
   expect(actor.received.filter(([event]) => event === 'chat:message')).toHaveLength(0);
-  expect(await (await connected('other')).request('media:state', {})).toEqual({ ok: true });
+  expect(await (await connected('other')).request('media:state', { microphone: false, camera: false }))
+    .toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
 });
 it('keeps stuck reads in the server budget across disconnects and recovers after settlement', async () => {
   const users = await Promise.all(Array.from({ length: 32 }, (_, n) => connected('user-' + n)));
   const raw = deferred();
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: raw.promise, settled: raw.promise.then(() => undefined, () => undefined) }));
-  for (const user of users) { user.send('media:state', {}); user.send('screen:state', {}); }
+  for (const user of users) { user.send('media:state', { microphone: false, camera: false }); user.send('screen:state', { sharing: false }); }
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64));
   await Promise.all(users.map((user) => user.close()));
   const fresh = await connected('fresh');
-  expect(await fresh.request('media:state', {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  expect(await fresh.request('media:state', { microphone: false, camera: false })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64);
   raw.resolve(); await new Promise<void>((resolve) => setImmediate(resolve));
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: Promise.resolve(), settled: Promise.resolve() }));
-  expect(await fresh.request('media:state', {})).toEqual({ ok: true });
+  await fresh.request('room:join', { roomId: 'stuck-budget' });
+  expect(await fresh.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true });
 });
 
 it('proactively disconnects all local sessions of one UID while preserving another user and room cleanup', async () => {
@@ -410,18 +1089,19 @@ it('observer failure cannot free the shared budget of outstanding SDK reads', as
   const users = await Promise.all(Array.from({ length: 32 }, (_, n) => connected('observed-' + n)));
   const raw = deferred();
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: raw.promise, settled: raw.promise.then(() => undefined, () => undefined) }));
-  for (const user of users) { user.send('media:state', {}); user.send('screen:state', {}); }
+  for (const user of users) { user.send('media:state', { microphone: false, camera: false }); user.send('screen:state', { sharing: false }); }
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64));
   const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
   const closed = users.map((user) => user.wait('disconnect'));
   for (const error of failed.values()) error({ code: 'FIREBASE_OBSERVER_FAILED' });
   await Promise.all(closed);
   const fresh = await connected('fresh');
-  expect(await fresh.request('media:state', {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  expect(await fresh.request('media:state', { microphone: false, camera: false })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64);
   raw.resolve(); await new Promise<void>((resolve) => setImmediate(resolve));
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: Promise.resolve(), settled: Promise.resolve() }));
-  expect(await fresh.request('media:state', {})).toEqual({ ok: true }); log.mockRestore();
+  await fresh.request('room:join', { roomId: 'observer-budget' });
+  expect(await fresh.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true }); log.mockRestore();
 });
 
 it.each([false, undefined, 'true', 1])('rejects an unverified handshake despite client-supplied verification: %s', async (claim) => {
@@ -572,6 +1252,18 @@ it('persists chat:send messages in Firestore before broadcasting and fails close
   mocks.persistRoomMessage.mockRejectedValueOnce(new RoomChatError('EVENT_FAILED'));
   expect(await value.request('chat:send', { text: 'No persistido' })).toMatchObject({ ok: false, error: { code: 'EVENT_FAILED' } });
   expect(value.received.slice(before).some(([name]) => name === 'chat:message')).toBe(false);
+});
+
+it('BUG-006: a deletion marker rejected by the message transaction produces no chat broadcast', async () => {
+  const sender = await connected('sender');
+  const observer = await connected('observer');
+  await sender.request('room:join', { roomId: 'room-1' });
+  await observer.request('room:join', { roomId: 'room-1' });
+  mocks.persistRoomMessage.mockRejectedValueOnce(new RoomChatError('ACCOUNT_UNAVAILABLE'));
+  const before = observer.received.length;
+  expect(await sender.request('chat:send', { text: 'No persistido' }))
+    .toMatchObject({ ok: false, error: { code: 'ACCOUNT_UNAVAILABLE' } });
+  expect(observer.received.slice(before).some(([name]) => name === 'chat:message')).toBe(false);
 });
 
 it('revalidates on re-joining the same roomId and kicks user if access was revoked', async () => {

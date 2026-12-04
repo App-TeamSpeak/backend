@@ -99,7 +99,10 @@ export function startApiServer(onFatal: () => void = () => undefined) {
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
   try {
-    server = app.listen(env.PORT, '0.0.0.0', httpListening);
+    const labBindHost = process.env.TEAMSPEAK_LAB_BIND_HOST;
+    if (labBindHost && (labBindHost !== '127.0.0.1' || env.NODE_ENV !== 'test'
+      || env.FIREBASE_PROJECT_ID !== 'demo-teamspeak-tests')) throw new Error('LAB_BIND_INVALID');
+    server = app.listen(env.PORT, labBindHost ?? '0.0.0.0', httpListening);
     server.on('error', httpError);
     server.once('close', shutdown);
   } catch (error) { abort(error, 'http_startup_failed'); }

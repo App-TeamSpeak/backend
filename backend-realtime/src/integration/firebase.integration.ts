@@ -1,4 +1,4 @@
-import { Timestamp } from 'firebase-admin/firestore';
+import { Timestamp, type Transaction } from 'firebase-admin/firestore';
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server as HttpServer } from 'node:http';
 import { TestSocketClient } from './socket-client';
@@ -132,11 +132,14 @@ function socketClient(token: string) {
 }
 it('authorizes real Socket.IO events for an active fixture and isolates another user', async () => {
   const firstToken = await fixtureToken('rt-first'); const secondToken = await fixtureToken('rt-second');
+  const room = firebase.getFirestoreDb().collection('rooms').doc('chat-fixture');
+  await room.create({ ownerId: 'rt-first', name: 'Chat fixture' });
+  await room.collection('members').doc('rt-second').create({ uid: 'rt-second' });
   await startTransport();
   const first = socketClient(firstToken); const second = socketClient(secondToken);
   await Promise.all([first.wait('connect'), second.wait('connect')]);
-  await first.request('room:join', { roomId: 'room' }); await second.request('room:join', { roomId: 'room' });
-  await first.request('chat:send', { text: 'fixture', uid: 'forged' });
+  await first.request('room:join', { roomId: 'chat-fixture' }); await second.request('room:join', { roomId: 'chat-fixture' });
+  await expect(first.request('chat:send', { text: 'fixture', uid: 'forged' })).resolves.toEqual({ ok: true });
   expect(await second.wait('chat:message')).toMatchObject({ authorId: 'rt-first', text: 'fixture' });
   await firebase.getFirestoreDb().doc('accountDeletions/rt-first').create({ status: 'pending' });
   // Supervision now disconnects the idle session without requiring another event.
@@ -152,6 +155,71 @@ it.each([{ status: 'pending' }, { status: 'blocked' }, { status: 'completed' }, 
   await startTransport();
   expect(await socketClient(token).wait('connect_error')).toMatchObject({ message: 'ACCOUNT_UNAVAILABLE' });
   expect(transport!.sockets.sockets.size).toBe(0);
+});
+it('BUG-006 serializes a pending deletion marker with message persistence (does not exercise SDK retry)', async () => {
+  const db = firebase.getFirestoreDb();
+  const uid = `bug006-${randomUUID()}`;
+  const roomId = `bug006-${randomUUID()}`;
+  const roomRef = db.collection('rooms').doc(roomId);
+  const markerRef = db.collection('accountDeletions').doc(uid);
+  const originalActivity = Timestamp.fromDate(new Date('2026-01-01T00:00:00.000Z'));
+  await roomRef.create({ ownerId: uid, lastActivityAt: originalActivity });
+
+  const originalRunTransaction = db.runTransaction.bind(db);
+  let enteredRoomRead!: () => void;
+  let releaseRoomRead!: () => void;
+  const roomReadReached = new Promise<void>((resolve) => { enteredRoomRead = resolve; });
+  const roomReadGate = new Promise<void>((resolve) => { releaseRoomRead = resolve; });
+  let paused = false;
+  db.runTransaction = ((updateFunction, options) => originalRunTransaction(async (transaction) => {
+    const gated = new Proxy(transaction, {
+      get(target, property, receiver) {
+        if (property === 'get') return async (reference: { path?: string }) => {
+          if (!paused && reference.path === roomRef.path) {
+            paused = true;
+            enteredRoomRead();
+            await roomReadGate;
+          }
+          return target.get(reference as Parameters<Transaction['get']>[0]);
+        };
+        return Reflect.get(target, property, receiver);
+      },
+    }) as Transaction;
+    return updateFunction(gated);
+  }, options)) as typeof db.runTransaction;
+
+  let save: typeof import('../services/room-chat.service.js').persistRoomMessage | undefined;
+  let persisted: Promise<Awaited<ReturnType<NonNullable<typeof save>>>> | undefined;
+  let markerWrite: Promise<unknown> | undefined;
+  try {
+    ({ persistRoomMessage: save } = await import('../services/room-chat.service.js'));
+    persisted = save(roomId, uid, 'serialized fixture');
+    await roomReadReached;
+    markerWrite = markerRef.create({ status: 'pending', observedAt: Timestamp.now() });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await markerRef.get()).toMatchObject({ exists: false });
+    releaseRoomRead();
+    const result = await persisted;
+    await markerWrite;
+
+    const messages = await roomRef.collection('messages').get();
+    expect(messages.docs).toHaveLength(1);
+    expect(messages.docs[0].data()).toMatchObject({ messageId: result.messageId, senderId: uid, text: 'serialized fixture' });
+    const activityAfterCommit = (await roomRef.get()).get('lastActivityAt') as Timestamp;
+    expect(activityAfterCommit.toMillis()).toBeGreaterThan(originalActivity.toMillis());
+    expect((await markerRef.get()).get('status')).toBe('pending');
+
+    await expect(save(roomId, uid, 'must not persist')).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+    expect((await roomRef.collection('messages').get()).docs).toHaveLength(1);
+    expect(((await roomRef.get()).get('lastActivityAt') as Timestamp).toMillis()).toBe(activityAfterCommit.toMillis());
+  } finally {
+    releaseRoomRead();
+    db.runTransaction = originalRunTransaction;
+    await markerWrite?.catch(() => undefined);
+    const messages = await roomRef.collection('messages').get();
+    await Promise.all(messages.docs.map((message) => message.ref.delete()));
+    await Promise.all([markerRef.delete(), roomRef.delete()]);
+  }
 });
 it('rejects a revoked real emulator token on a new connection', async () => {
   const token = await fixtureToken('rt-revoked');
@@ -179,6 +247,9 @@ it('fails closed with a controlled error after Firebase configuration becomes st
 
 it('real snapshots disconnect two idle sessions of the UID, preserve another UID and clean memberships', async () => {
   const token = await fixtureToken('rt-observed'); const otherToken = await fixtureToken('rt-unaffected');
+  const room = firebase.getFirestoreDb().collection('rooms').doc('observed-room');
+  await room.create({ ownerId: 'rt-unaffected', name: 'Observed fixture' });
+  await room.collection('members').doc('rt-observed').create({ uid: 'rt-observed' });
   await startTransport();
   const first = socketClient(token); const second = socketClient(token); const other = socketClient(otherToken);
   await Promise.all([first.wait('connect'), second.wait('connect'), other.wait('connect')]);
@@ -205,5 +276,7 @@ it('US-02 reads authoritative profiles through the isolated boundary and rejects
   await expect(requireCompleteProfile('rt-profile')).rejects.toMatchObject({ code: 'PROFILE_INCOMPLETE' });
   await firebase.getFirestoreDb().doc('users/rt-profile').delete();
   await fixtureToken('rt-profile');
-  await expect(requireCompleteProfile('rt-profile')).resolves.toBeUndefined();
+  await expect(requireCompleteProfile('rt-profile')).resolves.toEqual({
+    nombre: 'Fixture', apellido: 'Realtime', authorName: 'Fixture Realtime',
+  });
 });

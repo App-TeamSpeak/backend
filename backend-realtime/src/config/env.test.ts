@@ -52,6 +52,25 @@ describe('WebRTC ICE environment configuration', () => {
     expect(environmentSchema.safeParse(turnSettings).success).toBe(false);
   });
 
+  it.each(['stun:relay.example.test:3478', 'https://relay.example.test'])('rejects non-TURN URLs in TURN_SERVER_URL: %s', (url) => {
+    expect(environmentSchema.safeParse({
+      TURN_SERVER_URL: url,
+      TURN_SERVER_USERNAME: 'temporary-user',
+      TURN_SERVER_CREDENTIAL: 'temporary-credential',
+    }).success).toBe(false);
+  });
+
+  it('allows TCP/TLS TURN fallbacks as a URL list', () => {
+    const configuration = environmentSchema.parse({
+      TURN_SERVER_URL: 'turn:global.relay.example.test:80?transport=tcp, turns:global.relay.example.test:443?transport=tcp',
+      TURN_SERVER_USERNAME: 'temporary-user',
+      TURN_SERVER_CREDENTIAL: 'temporary-credential',
+    });
+    expect(getWebRtcIceServers(configuration)[1]).toMatchObject({
+      urls: ['turn:global.relay.example.test:80?transport=tcp', 'turns:global.relay.example.test:443?transport=tcp'],
+    });
+  });
+
   it('treats blank optional TURN settings as absent', () => {
     const configuration = environmentSchema.parse({
       TURN_SERVER_URL: '',

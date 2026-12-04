@@ -18,7 +18,7 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 | servidor → cliente | `room:access-revoked` | `{ roomId, code }`; gateway → socket afectado | `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
 | servidor → cliente | `webrtc:config` | `{ iceServers }`; gateway → socket autenticado que entra/reingresa | configuración TURN parcial impide iniciar el gateway |
 | cliente → servidor → cliente | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | payload opaco; emisor → gateway → otros sockets en su sala activa; gateway añade `fromUserId` verificado | errores de autorización por `error:message` y acknowledgement |
-| cliente → servidor → cliente | `media:state`, `screen:state` | payload opaco; emisor → gateway → otros sockets en su sala activa | errores de autorización por `error:message` y acknowledgement |
+| cliente → servidor → cliente | `media:state`, `screen:state` | booleanos validados por socket; gateway → otros sockets de la sala con el estado vigente agregado por UID | errores de autorización por `error:message` y acknowledgement |
 | servidor → cliente | `error:message` | `{ code, message }`; gateway → socket emisor | error controlado sin detalles internos |
 
 Los eventos protegidos responden `ack({ ok: true })` cuando se aceptan. Si se
@@ -45,6 +45,13 @@ propietario o tenga membresía. Si se reconecta, el cliente vuelve a emitir
 Las demás conexiones de la sala reciben `room:participant-joined` con el primer
 socket de cada usuario y `room:participant-left` al salir el último. Un ID vacío
 produce `ROOM_ID_REQUIRED` y un ID mal formado, `ROOM_ID_INVALID`.
+
+Si un UID tiene varias conexiones en la sala, sus indicadores de micrófono,
+cámara y pantalla son independientes: cada indicador es activo si alguna
+conexión vigente de ese UID lo publicó activo en su generación actual. El
+snapshot de ingreso envía a lo sumo un estado por UID y tipo. Al retirarse una
+conexión, el gateway recalcula y anuncia el estado de las restantes; el último
+socket sigue produciendo `room:participant-left`.
 
 Al entrar o reconectarse a una sala, el socket autenticado recibe
 `webrtc:config` con `{ iceServers }`: STUN usa `STUN_SERVER_URL` o el valor
@@ -180,6 +187,7 @@ npm run typecheck
 npm run build
 DOTENV_CONFIG_PATH=/dev/null npm run test:coverage
 node scripts/firebase-integration.cjs
+npm run test:bug-006:emulator
 # Si los puertos están ocupados, no detener servicios ajenos:
 TEAMSPEAK_FIRESTORE_PORT=8082 TEAMSPEAK_AUTH_PORT=9100 node scripts/firebase-integration.cjs
 ```
@@ -199,6 +207,12 @@ en paralelo con las suites de backend-api sobre el mismo proyecto demo.
 La configuración de integración está separada de la unitaria y usa orden
 mezclado con semilla 42. Las reglas locales deniegan acceso de clientes no Admin;
 no son reglas de producción ni una prueba de IAM.
+
+La regresión BUG-006 pausa una transacción real tras leer el marcador ausente y
+demuestra que la creación concurrente del marcador se serializa con el guardado:
+el guardado ya iniciado termina antes del marcador y el siguiente guardado lo
+rechaza sin modificar sala ni mensajes. Esto verifica serialización de la
+transacción; no fuerza ni verifica un retry real del SDK.
 
 Las unitarias de construcción utilizan SDK reales sin solicitudes remotas;
 las fallas parciales y errores de cierre usan mocks. Las inspecciones privadas
