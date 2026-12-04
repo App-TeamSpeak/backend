@@ -547,9 +547,9 @@ it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departin
   const beforeDeparture = observer.received.length;
   if (departure === 'disconnect') await screenTab.close();
   else expect(await screenTab.request('room:join', { roomId: 'other-room' })).toEqual({ ok: true });
-  expect(observer.received.slice(beforeDeparture).filter(([event]) => event === 'screen:state')).toEqual([
+  await vi.waitFor(() => expect(observer.received.slice(beforeDeparture).filter(([event]) => event === 'screen:state')).toEqual([
     ['screen:state', { fromUserId: 'alice', payload: { sharing: false } }],
-  ]);
+  ]));
   expect(observer.received.slice(beforeDeparture).some(([event]) => event === 'room:participant-left')).toBe(false);
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
