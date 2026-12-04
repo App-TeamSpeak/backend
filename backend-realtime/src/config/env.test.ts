@@ -82,4 +82,15 @@ describe('WebRTC ICE environment configuration', () => {
       { urls: 'stun:stun.l.google.com:19302' },
     ]);
   });
+
+  it('does not validate legacy TURN settings when Metered Peer is the media provider', () => {
+    const configuration = environmentSchema.parse({
+      MEDIA_PROVIDER: 'metered-peer',
+      METERED_REALTIME_KEY_ID: 'key-id',
+      METERED_REALTIME_KEY_SECRET: 'key-secret',
+      TURN_SERVER_URL: 'https://relay.example.test',
+    });
+
+    expect(configuration.MEDIA_PROVIDER).toBe('metered-peer');
+  });
 });

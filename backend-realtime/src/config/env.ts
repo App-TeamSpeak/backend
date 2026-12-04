@@ -11,6 +11,9 @@ const optionalSetting = (schema: z.ZodType<string>) => z.preprocess(
 
 export const environmentSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  MEDIA_PROVIDER: z.enum(['legacy', 'metered-peer']).default('legacy'),
+  METERED_REALTIME_KEY_ID: optionalSetting(z.string().min(1)),
+  METERED_REALTIME_KEY_SECRET: optionalSetting(z.string().min(1)),
   PORT: z.coerce.number().int().positive().default(10000),
   CORS_ORIGINS: list,
   FIREBASE_EXPECTED_PROJECT_ID: optionalSetting(z.string().min(1)),
@@ -19,20 +22,32 @@ export const environmentSchema = z.object({
   FIREBASE_CLIENT_EMAIL: optionalSetting(z.string().email()),
   FIREBASE_PRIVATE_KEY: optionalSetting(z.string().min(1)),
   STUN_SERVER_URL: optionalSetting(z.string().min(1)),
-  TURN_SERVER_URL: optionalSetting(z.string().min(1).refine((value) => value.split(',').every((url) => {
-    const normalized = url.trim();
-    return /^turns?:/i.test(normalized) && z.string().url().safeParse(normalized).success;
-  }), { message: 'TURN_SERVER_URL debe contener URLs turn: o turns: válidas, separadas por comas.' })),
+  TURN_SERVER_URL: optionalSetting(z.string().min(1)),
   TURN_SERVER_USERNAME: optionalSetting(z.string().min(1)),
   TURN_SERVER_CREDENTIAL: optionalSetting(z.string().min(1)),
 }).superRefine((value, context) => {
   const turnSettings = [value.TURN_SERVER_URL, value.TURN_SERVER_USERNAME, value.TURN_SERVER_CREDENTIAL];
-  if (turnSettings.some(Boolean) && !turnSettings.every(Boolean)) {
+  if (value.MEDIA_PROVIDER === 'legacy' && turnSettings.some(Boolean) && !turnSettings.every(Boolean)) {
     context.addIssue({
       code: 'custom',
       path: ['TURN_SERVER_URL'],
       message: 'TURN_SERVER_URL, TURN_SERVER_USERNAME y TURN_SERVER_CREDENTIAL deben configurarse juntos.',
     });
+  }
+  if (value.MEDIA_PROVIDER === 'legacy' && value.TURN_SERVER_URL
+    && !value.TURN_SERVER_URL.split(',').every((url) => {
+      const normalized = url.trim();
+      return /^turns?:/i.test(normalized) && z.string().url().safeParse(normalized).success;
+    })) {
+    context.addIssue({
+      code: 'custom',
+      path: ['TURN_SERVER_URL'],
+      message: 'TURN_SERVER_URL debe contener URLs turn: o turns: válidas, separadas por comas.',
+    });
+  }
+  if (value.MEDIA_PROVIDER === 'metered-peer'
+    && (!value.METERED_REALTIME_KEY_ID || !value.METERED_REALTIME_KEY_SECRET)) {
+    context.addIssue({ code: 'custom', path: ['METERED_REALTIME_KEY_ID'], message: 'Metered Realtime requiere KEY_ID y KEY_SECRET.' });
   }
 });
 
