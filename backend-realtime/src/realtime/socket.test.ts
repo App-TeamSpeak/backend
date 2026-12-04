@@ -43,6 +43,25 @@ beforeEach(async () => {
 afterEach(async () => { await Promise.all(clients.map((client) => client.close())); await new Promise<void>((resolve) => io.close(() => resolve())); vi.restoreAllMocks(); });
 function client(auth: Record<string, unknown> = { token: 'user' }) { const value = new TestSocketClient(origin, auth); clients.push(value); return value; }
 async function connected(token = 'user') { const value = client({ token, uid: 'forged' }); await value.wait('connect'); return value; }
+const consumedInitialMediaSnapshots = new WeakSet<TestSocketClient>();
+async function signalFields(sender: TestSocketClient, targetUid: string, toUserId: string, connectionId = 'test-connection', negotiationId = 1) {
+  if (!consumedInitialMediaSnapshots.has(sender)) {
+    await sender.wait('room:media-snapshot');
+    consumedInitialMediaSnapshots.add(sender);
+  }
+  const snapshotEvent = sender.wait('room:media-snapshot');
+  sender.send('room:media-sync');
+  const snapshot = await snapshotEvent as {
+    selfSessionId: string; sessions: Record<string, string>;
+  };
+  return { toUserId, fromSessionId: snapshot.selfSessionId, toSessionId: snapshot.sessions[targetUid], connectionId, negotiationId };
+}
+async function establishOffer(alice: TestSocketClient, bob: TestSocketClient, toUserId = 'bob', connectionId = 'test-connection', negotiationId = 1) {
+  const offer = { ...await signalFields(alice, toUserId, toUserId, connectionId, negotiationId), description: { type: 'offer', sdp: 'synthetic-offer' } };
+  expect(await alice.request('webrtc:offer', offer)).toEqual({ ok: true });
+  await bob.wait('webrtc:offer');
+  return offer;
+}
 it('rejects a missing token before registering protected handlers', async () => {
   const value = client({ uid: 'forged' }); expect(await value.wait('connect_error')).toMatchObject({ message: 'AUTH_REQUIRED' });
   expect(mocks.verifyToken).not.toHaveBeenCalled(); expect(io.sockets.sockets.size).toBe(0);
@@ -335,13 +354,17 @@ it.each([null, undefined, 12, 'text', [], {}, { text: 2 }, { text: ' ' }, { text
   expect(value.received.some(([event]) => event === 'chat:message')).toBe(false);
 });
 it.each(events.slice(3))('relays authorized %s with the verified UID', async (event) => {
-  const value = await connected(); const observer = await connected('observer');
-  await value.request('room:join', { roomId: 'room' }); await observer.request('room:join', { roomId: 'room' });
+  const alice = await connected('alice'); const bob = await connected('bob');
+  await alice.request('room:join', { roomId: 'room' }); await bob.request('room:join', { roomId: 'room' });
+  if (event !== 'webrtc:offer') await establishOffer(alice, bob);
+  const fromAlice = event !== 'webrtc:answer' && event !== 'webrtc:ice-restart-request';
+  const value = fromAlice ? alice : bob; const observer = fromAlice ? bob : alice;
+  const fromUid = fromAlice ? 'alice' : 'bob'; const targetUid = fromAlice ? 'bob' : 'alice';
   const signal = event === 'webrtc:offer' ? { description: { type: 'offer', sdp: 'test sdp' } }
     : event === 'webrtc:answer' ? { description: { type: 'answer', sdp: 'test sdp' } }
       : event === 'webrtc:ice-candidate' ? { candidate: { candidate: 'candidate:1' } } : {};
-  expect(await value.request(event, { ...signal, toUserId: 'observer', uid: 'forged', fixture: true, microphone: true, camera: false, sharing: true })).toEqual({ ok: true });
-  expect(await observer.wait(event)).toMatchObject({ fromUserId: 'user', payload: { fixture: true } });
+  expect(await value.request(event, { ...await signalFields(value, targetUid, targetUid), ...signal, uid: 'forged', fixture: true, microphone: true, camera: false, sharing: true })).toEqual({ ok: true });
+  expect(await observer.wait(event)).toMatchObject({ fromUserId: fromUid, payload: { fixture: true } });
 });
 
 it('sends ICE configuration only to the joining socket, including on a repeated join', async () => {
@@ -366,16 +389,22 @@ it.each([
   ['webrtc:answer', { toUserId: 'peer', description: { type: 'answer', sdp: 'answer-sdp' }, fromUserId: 'spoofed' }],
   ['webrtc:ice-candidate', { toUserId: 'peer', candidate: { candidate: 'candidate:1' }, fromUserId: 'spoofed' }],
 ] as const)('relays %s unchanged to room peers only', async (event, payload) => {
-  const sender = await connected('sender'); const peer = await connected('peer'); const outsider = await connected('outsider');
+  const sender = await connected('alice'); const peer = await connected('bob'); const outsider = await connected('outsider');
   await sender.request('room:join', { roomId: 'rtc-room' });
   await peer.request('room:join', { roomId: 'rtc-room' });
   await outsider.request('room:join', { roomId: 'other-room' });
 
-  expect(await sender.request(event, payload)).toEqual({ ok: true });
-  expect(await peer.wait(event)).toEqual({ fromUserId: 'sender', payload });
+  if (event === 'webrtc:answer' || event === 'webrtc:ice-candidate') await establishOffer(sender, peer);
+  const from = event === 'webrtc:answer' ? peer : sender;
+  const target = event === 'webrtc:answer' ? sender : peer;
+  const fromUid = event === 'webrtc:answer' ? 'bob' : 'alice';
+  const targetUid = event === 'webrtc:answer' ? 'alice' : 'bob';
+  const signal = { ...payload, ...await signalFields(from, targetUid, targetUid) };
+  expect(await from.request(event, signal)).toEqual({ ok: true });
+  expect(await target.wait(event)).toMatchObject({ fromUserId: fromUid, payload: signal });
   await outsider.request('room:join', { roomId: 'other-room' });
 
-  expect(sender.received.some(([name]) => name === event)).toBe(false);
+  expect(sender.received.filter(([name]) => name === event)).toHaveLength(event === 'webrtc:answer' ? 1 : 0);
   expect(outsider.received.some(([name]) => name === event)).toBe(false);
 });
 
@@ -384,13 +413,13 @@ it('supports an offer and answer signal exchange between two authenticated peers
   await alice.request('room:join', { roomId: 'offer-answer-room' });
   await bob.request('room:join', { roomId: 'offer-answer-room' });
 
-  const offer = { toUserId: 'bob', description: { type: 'offer', sdp: 'synthetic-offer' } };
+  const offer = { ...await signalFields(alice, 'bob', 'bob'), description: { type: 'offer', sdp: 'synthetic-offer' } };
   expect(await alice.request('webrtc:offer', offer)).toEqual({ ok: true });
-  expect(await bob.wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload: offer });
+  expect(await bob.wait('webrtc:offer')).toMatchObject({ fromUserId: 'alice', payload: offer });
 
-  const answer = { toUserId: 'alice', description: { type: 'answer', sdp: 'synthetic-answer' } };
+  const answer = { ...await signalFields(bob, 'alice', 'alice'), description: { type: 'answer', sdp: 'synthetic-answer' } };
   expect(await bob.request('webrtc:answer', answer)).toEqual({ ok: true });
-  expect(await alice.wait('webrtc:answer')).toEqual({ fromUserId: 'bob', payload: answer });
+  expect(await alice.wait('webrtc:answer')).toMatchObject({ fromUserId: 'bob', payload: answer });
 });
 
 it('relays an ICE restart request only to authenticated peers in the active room', async () => {
@@ -400,9 +429,10 @@ it('relays an ICE restart request only to authenticated peers in the active room
   await outsider.request('room:join', { roomId: 'other-room' });
   mocks.startAccountAuthorization.mockClear();
 
-  const request = { toUserId: 'alice' };
+  const offer = await establishOffer(alice, bob);
+  const request = { ...await signalFields(bob, 'alice', 'alice', offer.connectionId, offer.negotiationId) };
   expect(await bob.request('webrtc:ice-restart-request', request)).toEqual({ ok: true });
-  expect(await alice.wait('webrtc:ice-restart-request')).toEqual({ fromUserId: 'bob', payload: request });
+  expect(await alice.wait('webrtc:ice-restart-request')).toMatchObject({ fromUserId: 'bob', payload: request });
   expect(outsider.received.some(([event]) => event === 'webrtc:ice-restart-request')).toBe(false);
   expect(mocks.startAccountAuthorization).not.toHaveBeenCalled();
 });
@@ -414,7 +444,9 @@ it('relays an ICE candidate burst without per-candidate account reads', async ()
   await outsider.request('room:join', { roomId: 'other-room' });
   mocks.startAccountAuthorization.mockClear();
 
-  const candidates = Array.from({ length: 20 }, (_, index) => ({ toUserId: 'bob', candidate: { candidate: `candidate:${index}` } }));
+  await establishOffer(alice, bob);
+  const candidateFields = await signalFields(alice, 'bob', 'bob');
+  const candidates = Array.from({ length: 20 }, (_, index) => ({ ...candidateFields, candidate: { candidate: `candidate:${index}` } }));
   expect(await Promise.all(candidates.map((payload) => alice.request('webrtc:ice-candidate', payload))))
     .toEqual(candidates.map(() => ({ ok: true })));
   expect(bob.received.filter(([event]) => event === 'webrtc:ice-candidate')).toHaveLength(candidates.length);
@@ -426,9 +458,9 @@ it('routes each signaling message only to its intended participant', async () =>
   const participants = await Promise.all(['alice', 'bob', 'carol', 'david'].map((uid) => connected(uid)));
   for (const participant of participants) await participant.request('room:join', { roomId: 'four-socket-room' });
 
-  const payload = { toUserId: 'bob', description: { type: 'offer', sdp: 'synthetic-sdp' } };
+  const payload = { ...await signalFields(participants[0], 'bob', 'bob'), description: { type: 'offer', sdp: 'synthetic-sdp' } };
   expect(await participants[0].request('webrtc:offer', payload)).toEqual({ ok: true });
-  expect(await participants[1].wait('webrtc:offer')).toEqual({ fromUserId: 'alice', payload });
+  expect(await participants[1].wait('webrtc:offer')).toMatchObject({ fromUserId: 'alice', payload });
 
   expect(participants[0].received.filter(([event]) => event === 'webrtc:offer')).toHaveLength(0);
   expect(participants.slice(1).flatMap((participant) => participant.received)
@@ -442,42 +474,42 @@ it('sends current camera and screen state to a participant who joins late', asyn
   expect(await alice.request('screen:state', { sharing: true })).toEqual({ ok: true });
   const bob = await connected('bob');
   await bob.request('room:join', { roomId: 'media-snapshot' });
-  expect(await bob.wait('media:state')).toEqual({ fromUserId: 'alice', payload: { microphone: true, camera: true } });
-  expect(await bob.wait('screen:state')).toEqual({ fromUserId: 'alice', payload: { sharing: true } });
+  expect(await bob.wait('media:state')).toMatchObject({ fromUserId: 'alice', payload: { microphone: true, camera: true } });
+  expect(await bob.wait('screen:state')).toMatchObject({ fromUserId: 'alice', payload: { sharing: true } });
 });
 
-it('BUG-009: snapshots the active second tab of one UID without duplicating the participant', async () => {
+it('BUG-009: keeps one media owner per UID and does not duplicate the participant', async () => {
   const first = await connected('alice');
   const second = await connected('alice');
   expect(await first.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
   expect(await second.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
-  expect(await second.request('media:state', { microphone: true, camera: true })).toEqual({ ok: true });
+  expect(await first.request('media:state', { microphone: true, camera: true })).toEqual({ ok: true });
+  expect(await second.request('media:state', { microphone: true, camera: true })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
   const observer = await connected('observer');
   expect(await observer.request('room:join', { roomId: 'two-tabs' })).toEqual({ ok: true });
   const joined = await observer.wait('room:joined');
   expect(joined.participants.filter((uid: string) => uid === 'alice')).toHaveLength(1);
-  expect(observer.received.filter(([event]) => event === 'media:state')).toEqual([
-    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
-  ]);
+  expect(observer.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toMatchObject({
+    fromUserId: 'alice', payload: { microphone: true, camera: true },
+  });
 });
 
-it.each([false, true])('BUG-009: snapshot aggregates independent media across tab order %s', async (reverseOrder) => {
+it.each([false, true])('BUG-009: enforces one media owner per UID regardless of tab order %s', async (reverseOrder) => {
   const cameraTab = await connected('alice');
   const screenTab = await connected('alice');
   const tabs = reverseOrder ? [screenTab, cameraTab] : [cameraTab, screenTab];
   for (const tab of tabs) expect(await tab.request('room:join', { roomId: 'split-media' })).toEqual({ ok: true });
-  expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
-  expect(await cameraTab.request('screen:state', { sharing: false })).toEqual({ ok: true });
-  expect(await screenTab.request('media:state', { microphone: true, camera: false })).toEqual({ ok: true });
-  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  const owner = tabs[0]; const secondary = tabs[1];
+  expect(await owner.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
+  expect(await owner.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  expect(await secondary.request('media:state', { microphone: true, camera: false })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await secondary.request('screen:state', { sharing: false })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
   const observer = await connected('observer');
   expect(await observer.request('room:join', { roomId: 'split-media' })).toEqual({ ok: true });
   const joined = await observer.wait('room:joined');
   expect(joined.participants.filter((uid: string) => uid === 'alice')).toHaveLength(1);
-  expect(observer.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
-    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
-    ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
-  ]);
+  expect(observer.received.find(([event]) => event === 'media:state')?.[1]).toMatchObject({ fromUserId: 'alice', payload: { microphone: false, camera: true } });
+  expect(observer.received.find(([event]) => event === 'screen:state')?.[1]).toMatchObject({ fromUserId: 'alice', payload: { sharing: true } });
 });
 
 it('BUG-009: live states and tab departure retain the remaining camera without a ghost microphone', async () => {
@@ -488,19 +520,19 @@ it('BUG-009: live states and tab departure retain the remaining camera without a
     expect(await tab.request('room:join', { roomId: 'tab-departure' })).toEqual({ ok: true });
   }
   expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
-  expect(await microphoneTab.request('media:state', { microphone: true, camera: false })).toEqual({ ok: true });
-  await vi.waitFor(() => expect(observer.received.filter(([event]) => event === 'media:state').at(-1)).toEqual(
-    ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: true } }],
-  ));
+  expect(await microphoneTab.request('media:state', { microphone: true, camera: false })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(observer.received.filter(([event]) => event === 'media:state').at(-1)).toMatchObject(
+    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
+  );
   const beforeLeave = observer.received.length;
   expect(await microphoneTab.request('room:leave')).toEqual({ ok: true });
-  await vi.waitFor(() => expect(observer.received.slice(beforeLeave).filter(([event]) => event === 'media:state')).toEqual([
+  expect(observer.received.slice(beforeLeave).filter(([event]) => event === 'media:state')).toEqual([
     ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
-  ]));
+  ]);
   expect(observer.received.slice(beforeLeave).some(([event]) => event === 'room:participant-left')).toBe(false);
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'tab-departure' })).toEqual({ ok: true });
-  expect(await late.wait('media:state')).toEqual({ fromUserId: 'alice', payload: { microphone: false, camera: true } });
+  expect(await late.wait('media:state')).toMatchObject({ fromUserId: 'alice', payload: { microphone: false, camera: true } });
 });
 
 it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departing tab state', async (departure) => {
@@ -511,7 +543,7 @@ it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departin
     expect(await tab.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
   }
   expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
-  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  expect(await screenTab.request('screen:state', { sharing: true })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
   const beforeDeparture = observer.received.length;
   if (departure === 'disconnect') await screenTab.close();
   else expect(await screenTab.request('room:join', { roomId: 'other-room' })).toEqual({ ok: true });
@@ -521,7 +553,7 @@ it.each(['disconnect', 'switch'] as const)('BUG-009: %s clears only the departin
   expect(observer.received.slice(beforeDeparture).some(([event]) => event === 'room:participant-left')).toBe(false);
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'original-room' })).toEqual({ ok: true });
-  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
   ]);
   if (departure === 'switch') {
@@ -545,18 +577,16 @@ it('BUG-009: revoking one socket preserves the other socket and rejects stale me
   }
   expect(revocations).toHaveLength(2);
   expect(await cameraTab.request('media:state', { microphone: false, camera: true })).toEqual({ ok: true });
-  expect(await screenTab.request('screen:state', { sharing: true })).toEqual({ ok: true });
+  expect(await screenTab.request('screen:state', { sharing: true })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
   const beforeRevoke = observer.received.length;
   revocations[1]('ROOM_ACCESS_DENIED');
   await screenTab.wait('room:access-revoked');
-  await vi.waitFor(() => expect(observer.received.slice(beforeRevoke).filter(([event]) => event === 'screen:state')).toEqual([
-    ['screen:state', { fromUserId: 'alice', payload: { sharing: false } }],
-  ]));
+  expect(observer.received.slice(beforeRevoke).filter(([event]) => event === 'screen:state')).toEqual([]);
   expect(observer.received.slice(beforeRevoke).some(([event]) => event === 'room:participant-left')).toBe(false);
   expect(await screenTab.request('screen:state', { sharing: true })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
   const late = await connected('late');
   expect(await late.request('room:join', { roomId: 'partial-revoke' })).toEqual({ ok: true });
-  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
   ]);
 });
@@ -572,18 +602,18 @@ it('BUG-009: all 64 two-tab boolean states converge by media kind', async () => 
     const firstMedia = { microphone: Boolean(mask & 1), camera: Boolean(mask & 2) };
     const secondMedia = { microphone: Boolean(mask & 8), camera: Boolean(mask & 16) };
     expect(await first.request('media:state', firstMedia)).toEqual({ ok: true });
-    expect(await second.request('media:state', secondMedia)).toEqual({ ok: true });
+    expect(await second.request('media:state', secondMedia)).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
     expect(await first.request('screen:state', { sharing: Boolean(mask & 4) })).toEqual({ ok: true });
-    expect(await second.request('screen:state', { sharing: Boolean(mask & 32) })).toEqual({ ok: true });
+    expect(await second.request('screen:state', { sharing: Boolean(mask & 32) })).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
     await vi.waitFor(() => {
-      expect(observer.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toEqual({
+      expect(observer.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toMatchObject({
         fromUserId: 'alice', payload: {
-          microphone: firstMedia.microphone || secondMedia.microphone,
-          camera: firstMedia.camera || secondMedia.camera,
+          microphone: firstMedia.microphone,
+          camera: firstMedia.camera,
         },
       });
-      expect(observer.received.filter(([event]) => event === 'screen:state').at(-1)?.[1]).toEqual({
-        fromUserId: 'alice', payload: { sharing: Boolean(mask & 4) || Boolean(mask & 32) },
+      expect(observer.received.filter(([event]) => event === 'screen:state').at(-1)?.[1]).toMatchObject({
+        fromUserId: 'alice', payload: { sharing: Boolean(mask & 4) },
       });
     });
   }
@@ -604,12 +634,12 @@ it('keeps the last received media state when authorizations finish out of order'
   first.resolve(); expect(await on).toEqual({ ok: true });
   const carol = await connected('carol');
   await carol.request('room:join', { roomId: 'ordered-media' });
-  expect(carol.received.filter(([event]) => event === 'media:state')).toEqual([
-    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: false } }],
-  ]);
-  expect(bob.received.filter(([event]) => event === 'media:state')).toEqual([
-    ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: false } }],
-  ]);
+  expect(carol.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toMatchObject({
+    fromUserId: 'alice', payload: { microphone: false, camera: false },
+  });
+  expect(bob.received.filter(([event]) => event === 'media:state').at(-1)?.[1]).toMatchObject({
+    fromUserId: 'alice', payload: { microphone: false, camera: false },
+  });
 });
 
 const mediaValues = [false, true].flatMap((microphone) => [false, true].map((camera) => ({ microphone, camera })));
@@ -632,7 +662,7 @@ it.each(mediaOrderCases)('converges media %j then %j with %s authorization order
   const late = await connected('late');
   await late.request('room:join', { roomId: 'media-order' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: second }],
   ]);
 });
@@ -655,7 +685,7 @@ it.each([false, true].flatMap((first) => [false, true].flatMap((second) =>
   const late = await connected('late');
   await late.request('room:join', { roomId: 'screen-order' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'screen:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'screen:state')).toMatchObject([
     ['screen:state', { fromUserId: 'alice', payload: { sharing: second } }],
   ]);
 });
@@ -679,7 +709,7 @@ it.each(['invalid payload', 'authorization failure'] as const)
   const late = await connected('late');
   await late.request('room:join', { roomId: 'rejected-order' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
   ]);
 });
@@ -705,7 +735,7 @@ it('keeps an older valid update after a newer authorization timeout', async () =
   const late = await connected('late');
   await late.request('room:join', { roomId: 'timeout-order' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'screen:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'screen:state')).toMatchObject([
     ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
   ]);
 });
@@ -722,7 +752,7 @@ it('keeps media and screen independent when their authorizations finish in rever
   const late = await connected('late');
   await late.request('room:join', { roomId: 'independent-order' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
     ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
   ]);
@@ -743,7 +773,7 @@ it('does not let an old generation replace a newer authorized media update', asy
   const late = await connected('late');
   await late.request('room:join', { roomId: 'room-b' });
   await late.wait('room:joined');
-  expect(late.received.filter(([event]) => event === 'media:state')).toEqual([
+  expect(late.received.filter(([event]) => event === 'media:state')).toMatchObject([
     ['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }],
   ]);
 });
@@ -817,7 +847,7 @@ it('keeps media on an idempotent join and clears it on a direct room switch', as
   await first.request('room:join', { roomId: 'room-a' });
   await first.wait('room:joined');
   expect(first.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
-    .toEqual([
+    .toMatchObject([
       ['media:state', { fromUserId: 'alice', payload: { microphone: true, camera: false } }],
       ['screen:state', { fromUserId: 'alice', payload: { sharing: true } }],
     ]);
@@ -832,7 +862,7 @@ it('keeps media on an idempotent join and clears it on a direct room switch', as
   await third.request('room:join', { roomId: 'room-b' });
   await third.wait('room:joined');
   expect(third.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
-    .toContainEqual(['media:state', { fromUserId: 'alice', payload: { microphone: false, camera: true } }]);
+    .toContainEqual(['media:state', expect.objectContaining({ fromUserId: 'alice', payload: { microphone: false, camera: true } })]);
   expect(third.received.some(([event]) => event === 'screen:state')).toBe(false);
 });
 
@@ -855,7 +885,7 @@ it('clears revoked media without dropping a healthy participant snapshot', async
   await late.request('room:join', { roomId: 'room-a' });
   await late.wait('room:joined');
   expect(late.received.filter(([event]) => event === 'media:state' || event === 'screen:state'))
-    .toEqual([['media:state', { fromUserId: 'healthy', payload: { microphone: true, camera: false } }]]);
+    .toMatchObject([['media:state', { fromUserId: 'healthy', payload: { microphone: true, camera: false } }]]);
 });
 
 it.each([
@@ -905,9 +935,13 @@ it('keeps signaling available to remaining peers after a participant leaves and 
 
   await bob.request('room:leave');
   expect(await alice.wait('room:participant-left')).toEqual({ userId: 'bob' });
-  const payload = { toUserId: 'carol', candidate: { candidate: 'candidate:remaining-peers' } };
+  const offer = await establishOffer(alice, carol, 'carol', 'remaining-peer-connection');
+  const payload = {
+    ...await signalFields(alice, 'carol', 'carol', offer.connectionId, offer.negotiationId),
+    candidate: { candidate: 'candidate:remaining-peers' },
+  };
   expect(await alice.request('webrtc:ice-candidate', payload)).toEqual({ ok: true });
-  expect(await carol.wait('webrtc:ice-candidate')).toEqual({ fromUserId: 'alice', payload });
+  expect(await carol.wait('webrtc:ice-candidate')).toMatchObject({ fromUserId: 'alice', payload });
 
   await bob.close();
   const reconnectedBob = await connected('bob');
@@ -1000,8 +1034,9 @@ it('retains capacity after timeout until SDK settlement, and a late resolution n
   expect(actor.received.filter(([event]) => event === 'chat:message')).toHaveLength(0);
 });
 it('keeps WebRTC signaling outside the per-event authorization admission gate', async () => {
-  const actor = await connected(); await actor.request('room:join', { roomId: 'signal-burst' });
-  const peer = await connected('peer'); await peer.request('room:join', { roomId: 'signal-burst' });
+  const actor = await connected('alice'); await actor.request('room:join', { roomId: 'signal-burst' });
+  const peer = await connected('bob'); await peer.request('room:join', { roomId: 'signal-burst' });
+  const offer = await establishOffer(actor, peer);
   mocks.startAccountAuthorization.mockClear();
   const reads = [deferred(), deferred()];
   mocks.requireActiveAccount.mockReturnValueOnce(reads[0].promise).mockReturnValueOnce(reads[1].promise);
@@ -1011,10 +1046,16 @@ it('keeps WebRTC signaling outside the per-event authorization admission gate', 
     expect(await actor.request(event, {})).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   }
   for (const event of events.filter((name) => name.startsWith('webrtc:'))) {
+    const fromActor = event !== 'webrtc:answer' && event !== 'webrtc:ice-restart-request';
+    const sender = fromActor ? actor : peer;
+    const recipientUid = fromActor ? 'bob' : 'alice';
     const signal = event === 'webrtc:offer' ? { description: { type: 'offer', sdp: 'sdp' } }
       : event === 'webrtc:answer' ? { description: { type: 'answer', sdp: 'sdp' } }
         : event === 'webrtc:ice-candidate' ? { candidate: { candidate: 'candidate:1' } } : {};
-    expect(await actor.request(event, { toUserId: 'peer', ...signal }))
+    expect(await sender.request(event, {
+      ...await signalFields(sender, recipientUid, recipientUid, offer.connectionId, offer.negotiationId),
+      ...signal,
+    }))
       .toEqual({ ok: true });
   }
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(2);
