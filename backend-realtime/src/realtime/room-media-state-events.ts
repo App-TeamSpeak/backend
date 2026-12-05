@@ -20,7 +20,8 @@ export function registerRoomMediaStateEvents(
         report(socket, 'ROOM_ACCESS_DENIED', ack);
         return;
       }
-      if (presence.snapshot(socket, roomId).sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
+      const mediaState = presence.readSnapshotState(socket, roomId);
+      if (mediaState.sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
         report(socket, 'ROOM_ACCESS_DENIED', ack); return;
       }
       if (!validPayload) { report(socket, 'EVENT_FAILED', ack); return; }
@@ -33,7 +34,7 @@ export function registerRoomMediaStateEvents(
       const state = { generation, revision: receivedRevision, payload };
       if (event === 'media:state') socket.data.mediaState = state;
       else socket.data.screenState = state;
-      const current = presence.aggregate(socket, roomId, socket.data.user.uid);
+      const current = presence.aggregate(socket, roomId, socket.data.user.uid, mediaState);
       socket.to(roomId).emit(event, { fromUserId: socket.data.user.uid, fromSessionId: socket.data.mediaSessionId,
         payload: event === 'media:state' ? current.media : current.screen });
       ack?.({ ok: true });
