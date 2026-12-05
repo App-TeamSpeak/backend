@@ -5,4 +5,5 @@
 - `room-media-presence.ts` aggregates one active media session per account. Its revisions are observable by frontend reconciliation; do not increment or reorder them casually.
 - The media-state handlers verify room generation and current media-session ownership before updating or broadcasting state.
 - Chat sends bind to the room generation captured on receipt and recheck authorization after persistence before emitting.
-- Keep signaling validation, negotiation identity, and stale-session rejection intact. Focused contract suite: `socket.test.ts`.
+- `legacy-signaling-events.ts` owns legacy offer/answer/candidate routing; keep negotiation identity, initiator ordering, and stale-session rejection intact. Signaling is excluded when MeteredPeer is active.
+- Focused contract suite: `socket.test.ts`.

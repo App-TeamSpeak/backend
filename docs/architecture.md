@@ -12,6 +12,7 @@ flowchart LR
   Protect --> RoomFlow[Room join/leave transitions]
   Protect --> ChatEvents[room-chat-events]
   Protect --> MediaEvents[room-media-state-events]
+  RT --> LegacySignals[legacy-signaling-events]
   RoomFlow --> Presence[room-media-presence]
   ChatEvents --> RoomRules[room-chat service]
   MediaEvents --> Presence
@@ -31,6 +32,7 @@ flowchart LR
 | Realtime connection and room transitions | [`socket.ts`](../backend-realtime/src/realtime/socket.ts) | Authentication gate, protected event admission, serialized join/leave, shutdown |
 | Realtime chat | [`room-chat-events.ts`](../backend-realtime/src/realtime/room-chat-events.ts) | Authorized chat persistence and broadcast |
 | Realtime media state | [`room-media-state-events.ts`](../backend-realtime/src/realtime/room-media-state-events.ts) | Ownership and generation checks before media-state broadcast |
+| Legacy WebRTC signaling | [`legacy-signaling-events.ts`](../backend-realtime/src/realtime/legacy-signaling-events.ts) | Active room/session validation, per-pair negotiation generations, offer/answer/candidate routing; registered only for the legacy provider |
 | Presence snapshots | [`room-media-presence.ts`](../backend-realtime/src/realtime/room-media-presence.ts) | UID aggregation, active media-session snapshot, participant notices |
 | Metered access | [`Metered routes`](../backend-realtime/src/routes/metered-media.routes.ts), [`service`](../backend-realtime/src/services/metered-realtime.service.ts) | Token issuance, lease checks and provider revocation |
 
