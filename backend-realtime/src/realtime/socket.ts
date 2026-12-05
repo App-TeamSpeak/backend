@@ -7,6 +7,9 @@ import { FirebaseConfigurationError } from '../config/firebase';
 import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
 import { ensureRoomAccessible, persistRoomMessage, RoomChatError, syncRoomPresence, watchRoomAccess } from '../services/room-chat.service';
+import { disconnectMeteredRoomSession } from '../services/metered-realtime.service';
+import { setMediaSessionServer } from './media-session-access';
+import { revokeMediaSessionLease } from '../services/media-session-lease.service';
 
 const lifecycles = new WeakMap<Server, { stop(): void; drain(): Promise<void> }>();
 export function getRealtimeLifecycle(io: Server) {
@@ -73,6 +76,7 @@ function isValidSignal(event: string, payload: unknown): boolean {
 export function createRealtimeServer(httpServer: HttpServer): Server {
   const corsOrigin = env.CORS_ORIGINS.length ? env.CORS_ORIGINS : env.NODE_ENV === 'production' ? false : true;
   const io = new Server(httpServer, { cors: { origin: corsOrigin } });
+  setMediaSessionServer(io);
 
   const access = createAccountAccess();
   let stopping = false;
@@ -200,6 +204,12 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     };
     const revokeRoomAccess = (expectedRoomId: string, generation: number, code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => {
       if (socket.data.roomId !== expectedRoomId || socket.data.roomGeneration !== generation) return;
+      const sessionId = socket.data.mediaSessionId as string | undefined;
+      if (sessionId) {
+        void disconnectMeteredRoomSession(expectedRoomId, socket.data.user.uid, sessionId);
+        if (env.MEDIA_PROVIDER === 'metered-peer') void revokeMediaSessionLease(expectedRoomId, socket.data.user.uid, sessionId)
+          .catch(() => console.error({ event: 'media_lease_revoke_failed', code: 'MEDIA_SESSION_REVOKE_FAILED' }));
+      }
       revocationEpoch++;
       socket.data.roomGeneration = generation + 1;
       delete socket.data.roomId;
@@ -284,7 +294,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           announceMediaSnapshot(socket, roomId);
           socket.emit('room:media-snapshot', mediaSessionSnapshot(socket, roomId));
           socket.emit('room:joined', { roomId, ...roomParticipantDirectory(socket, roomId) });
-          socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
+          if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
           appliedTransitionRevision = Math.max(appliedTransitionRevision, receivedRevision);
           ack?.({ ok: true });
           return;
@@ -309,7 +319,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           return;
         }
         announceParticipant(socket, roomId);
-        socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
+        if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
         schedulePresenceSync(roomId, socket.data.user.uid);
         appliedTransitionRevision = receivedRevision;
         ack?.({ ok: true });
@@ -386,7 +396,8 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     // ICE candidates arrive in bursts. Keep the long-lived Firebase account
     // watcher and active-room membership as the authorization boundary, but
     // do not perform a Firestore read for every signaling packet.
-    for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'webrtc:ice-restart-request']) {
+    for (const event of env.MEDIA_PROVIDER === 'legacy'
+      ? ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'webrtc:ice-restart-request'] : []) {
       socket.on(event, (payload: unknown, ack?: Ack) => {
         const roomId = socket.data.roomId as string | undefined;
         const allowed = socket.connected && !stopping && !socket.data.accountAccessBlocked;
@@ -635,6 +646,12 @@ function isUserInRoom(io: Server, roomId: string, uid: string): boolean {
 
 async function leaveRoom(socket: Socket, detachWatcher?: () => void): Promise<string | undefined> {
   const roomId = socket.data.roomId as string | undefined;
+  const sessionId = socket.data.mediaSessionId as string | undefined;
+  if (roomId && sessionId) {
+    void disconnectMeteredRoomSession(roomId, socket.data.user.uid, sessionId);
+    if (env.MEDIA_PROVIDER === 'metered-peer') void revokeMediaSessionLease(roomId, socket.data.user.uid, sessionId)
+      .catch(() => console.error({ event: 'media_lease_revoke_failed', code: 'MEDIA_SESSION_REVOKE_FAILED' }));
+  }
   socket.data.roomGeneration = ((socket.data.roomGeneration as number | undefined) ?? 0) + 1;
   clearMediaState(socket);
   detachWatcher?.();

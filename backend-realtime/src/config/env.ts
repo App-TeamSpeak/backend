@@ -27,6 +27,8 @@ export const environmentSchema = z.object({
   TURN_SERVER_CREDENTIAL: optionalSetting(z.string().min(1)),
 }).superRefine((value, context) => {
   const turnSettings = [value.TURN_SERVER_URL, value.TURN_SERVER_USERNAME, value.TURN_SERVER_CREDENTIAL];
+  // Metered Peer handles media transport itself; legacy TURN settings must not
+  // prevent that provider from starting.
   if (value.MEDIA_PROVIDER === 'legacy' && turnSettings.some(Boolean) && !turnSettings.every(Boolean)) {
     context.addIssue({
       code: 'custom',
