@@ -10,6 +10,8 @@ import { ensureRoomAccessible, persistRoomMessage, RoomChatError, syncRoomPresen
 import { disconnectMeteredRoomSession } from '../services/metered-realtime.service';
 import { setMediaSessionServer } from './media-session-access';
 import { revokeMediaSessionLease } from '../services/media-session-lease.service';
+import { createRoomMediaPresence } from './room-media-presence';
+import { isValidSignal } from './signaling-validation';
 
 const lifecycles = new WeakMap<Server, { stop(): void; drain(): Promise<void> }>();
 export function getRealtimeLifecycle(io: Server) {
@@ -48,35 +50,11 @@ function report(socket: Socket, code: Code, ack?: Ack) {
   ack?.({ ok: false, error });
 }
 
-function isValidSignal(event: string, payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
-  const toUserId = field(payload, 'toUserId');
-  if (typeof toUserId !== 'string' || !toUserId || toUserId.length > 128) return false;
-  if (event === 'webrtc:ice-restart-request') return field(payload, 'description') === undefined && field(payload, 'candidate') === undefined;
-  if (event === 'webrtc:offer' || event === 'webrtc:answer') {
-    const description = field(payload, 'description');
-    const expectedType = event === 'webrtc:offer' ? 'offer' : 'answer';
-    const sdp = field(description, 'sdp');
-    return field(description, 'type') === expectedType && typeof sdp === 'string' && sdp.length > 0 && sdp.length <= 262_144;
-  }
-  if (event === 'webrtc:ice-candidate') {
-    const candidate = field(payload, 'candidate');
-    const value = field(candidate, 'candidate');
-    const mid = field(candidate, 'sdpMid');
-    const line = field(candidate, 'sdpMLineIndex');
-    const fragment = field(candidate, 'usernameFragment');
-    return typeof value === 'string' && value.length <= 4096
-      && (mid === undefined || mid === null || (typeof mid === 'string' && mid.length <= 256))
-      && (line === undefined || line === null || (typeof line === 'number' && Number.isInteger(line) && line >= 0))
-      && (fragment === undefined || fragment === null || (typeof fragment === 'string' && fragment.length <= 256));
-  }
-  return false;
-}
-
 export function createRealtimeServer(httpServer: HttpServer): Server {
   const corsOrigin = env.CORS_ORIGINS.length ? env.CORS_ORIGINS : env.NODE_ENV === 'production' ? false : true;
   const io = new Server(httpServer, { cors: { origin: corsOrigin } });
   setMediaSessionServer(io);
+  const roomPresence = createRoomMediaPresence(io);
 
   const access = createAccountAccess();
   let stopping = false;
@@ -86,7 +64,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     const key = `${roomId}:${uid}`;
     const previous = presenceQueues.get(key) ?? Promise.resolve();
     const task = previous.then(async () => {
-      await syncRoomPresence(roomId, uid, isUserInRoom(io, roomId, uid));
+      await syncRoomPresence(roomId, uid, roomPresence.isUserInRoom(roomId, uid));
     }).finally(() => {
       if (presenceQueues.get(key) === task) presenceQueues.delete(key);
     });
@@ -219,10 +197,10 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         try { await socket.leave(expectedRoomId); }
         finally {
           schedulePresenceSync(expectedRoomId, socket.data.user.uid);
-          announceRemainingMedia(socket, expectedRoomId);
+          roomPresence.announceRemainingMedia(socket, expectedRoomId);
           if (socket.connected) {
             socket.emit('room:access-revoked', { roomId: expectedRoomId, code });
-            notifyParticipantLeft(socket, expectedRoomId);
+            roomPresence.notifyParticipantLeft(socket, expectedRoomId);
           }
         }
       })();
@@ -274,7 +252,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           const code = error instanceof RoomChatError ? error.code : 'AUTHORIZATION_UNAVAILABLE';
           if (socket.data.roomId === roomId && (code === 'ROOM_NOT_FOUND' || code === 'ROOM_ACCESS_DENIED')) {
             revocationEpoch++;
-            const leftRoomId = await leaveRoom(socket, detachRoomWatcher);
+            const leftRoomId = await leaveRoom(socket, roomPresence, detachRoomWatcher);
             if (leftRoomId) schedulePresenceSync(leftRoomId, socket.data.user.uid);
             if (socket.connected) socket.emit('room:access-revoked', { roomId, code });
           }
@@ -291,15 +269,15 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           if (!socket.data.roomWatcher) {
             attachRoomWatcher(roomId, (socket.data.roomGeneration as number | undefined) ?? 0);
           }
-          announceMediaSnapshot(socket, roomId);
-          socket.emit('room:media-snapshot', mediaSessionSnapshot(socket, roomId));
-          socket.emit('room:joined', { roomId, ...roomParticipantDirectory(socket, roomId) });
+          roomPresence.announceMediaSnapshot(socket, roomId);
+          socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId));
+          socket.emit('room:joined', { roomId, ...roomPresence.participantDirectory(socket, roomId) });
           if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
           appliedTransitionRevision = Math.max(appliedTransitionRevision, receivedRevision);
           ack?.({ ok: true });
           return;
         }
-        const previousRoomId = await leaveRoom(socket, detachRoomWatcher);
+        const previousRoomId = await leaveRoom(socket, roomPresence, detachRoomWatcher);
         if (previousRoomId) schedulePresenceSync(previousRoomId, socket.data.user.uid);
         if (!allowed()) { report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
         await socket.join(roomId);
@@ -318,7 +296,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           report(socket, 'ROOM_ACCESS_DENIED', ack);
           return;
         }
-        announceParticipant(socket, roomId);
+        roomPresence.announceParticipant(socket, roomId);
         if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
         schedulePresenceSync(roomId, socket.data.user.uid);
         appliedTransitionRevision = receivedRevision;
@@ -334,7 +312,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       try {
         if (!allowed()) { report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
         if (receivedRevision < appliedTransitionRevision) { report(socket, 'ROOM_ACCESS_DENIED', ack); return; }
-        const leftRoomId = await leaveRoom(socket, detachRoomWatcher);
+        const leftRoomId = await leaveRoom(socket, roomPresence, detachRoomWatcher);
         if (leftRoomId) schedulePresenceSync(leftRoomId, socket.data.user.uid);
         appliedTransitionRevision = receivedRevision;
         appliedLeaveRevision = receivedRevision;
@@ -389,8 +367,8 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     socket.on('room:media-sync', () => {
       const roomId = socket.data.roomId as string | undefined;
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
-        socket.emit('room:media-snapshot', mediaSessionSnapshot(socket, roomId));
-        announceMediaSnapshot(socket, roomId);
+        socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId));
+        roomPresence.announceMediaSnapshot(socket, roomId);
       }
     });
     // ICE candidates arrive in bursts. Keep the long-lived Firebase account
@@ -415,10 +393,10 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         }
         const targetSession = field(payload, 'toSessionId');
         if (sourceSession !== undefined && (sourceSession !== socket.data.mediaSessionId
-          || mediaSessionSnapshot(socket, roomId).sessions[socket.data.user.uid] !== sourceSession)) {
+          || roomPresence.snapshot(socket, roomId).sessions[socket.data.user.uid] !== sourceSession)) {
           report(socket, 'ROOM_ACCESS_DENIED', ack); return;
         }
-        if (typeof toUserId === 'string' && mediaSessionSnapshot(socket, roomId).sessions[toUserId] !== targetSession) {
+        if (typeof toUserId === 'string' && roomPresence.snapshot(socket, roomId).sessions[toUserId] !== targetSession) {
           report(socket, 'ROOM_ACCESS_DENIED', ack); return;
         }
         if (!isValidSignal(event, payload)) {
@@ -485,7 +463,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           report(socket, 'ROOM_ACCESS_DENIED', ack);
           return;
         }
-        if (mediaSessionSnapshot(socket, roomId).sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
+        if (roomPresence.snapshot(socket, roomId).sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
           report(socket, 'ROOM_ACCESS_DENIED', ack); return;
         }
         if (!validPayload) { report(socket, 'EVENT_FAILED', ack); return; }
@@ -498,7 +476,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         const state = { generation, revision: receivedRevision, payload };
         if (event === 'media:state') socket.data.mediaState = state;
         else socket.data.screenState = state;
-        const current = aggregateUserMedia(socket, roomId, socket.data.user.uid);
+        const current = roomPresence.aggregate(socket, roomId, socket.data.user.uid);
         socket.to(roomId).emit(event, { fromUserId: socket.data.user.uid, fromSessionId: socket.data.mediaSessionId,
           payload: event === 'media:state' ? current.media : current.screen });
         ack?.({ ok: true });
@@ -512,139 +490,15 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       clearMediaState(socket);
       detachRoomWatcher();
       if (roomId) {
-        notifyParticipantLeft(socket, roomId);
-        announceRemainingMedia(socket, roomId);
+        roomPresence.notifyParticipantLeft(socket, roomId);
+        roomPresence.announceRemainingMedia(socket, roomId);
         schedulePresenceSync(roomId, socket.data.user.uid);
       }
     });
   });
   return io;
 }
-function roomParticipantDirectory(
-  socket: Socket,
-  roomId: string,
-  excludeSocketId?: string,
-): { participants: string[]; participantNames: Record<string, string | null> } {
-  const participants: string[] = [];
-  const participantNames: Record<string, string | null> = {};
-  const seen = new Set<string>();
-  for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
-    if (id === excludeSocketId) continue;
-    const data = socket.nsp.sockets.get(id)?.data;
-    const uid = data?.user?.uid;
-    if (data?.roomId === roomId && typeof uid === 'string') {
-      if (!seen.has(uid)) {
-        seen.add(uid);
-        participants.push(uid);
-        participantNames[uid] = (data.authorName as string | null | undefined) ?? null;
-      } else if (participantNames[uid] === null && typeof data.authorName === 'string' && data.authorName.trim()) {
-        participantNames[uid] = data.authorName;
-      }
-    }
-  }
-  return { participants, participantNames };
-}
-
-// One media owner per UID: the first active socket keeps ownership until it leaves.
-// Presence remains aggregated by UID; other tabs retain chat and take over on owner exit.
-function mediaSessionSnapshot(socket: Socket, roomId: string) {
-  const sessions: Record<string, string> = {};
-  const media: Record<string, { microphone: boolean; camera: boolean; sharing: boolean }> = {};
-  for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
-    const peer = socket.nsp.sockets.get(id);
-    if (peer?.connected && peer.data.roomId === roomId && peer.data.mediaSessionId) {
-      const uid = peer.data.user.uid as string;
-      if (!sessions[uid]) {
-        sessions[uid] = peer.data.mediaSessionId as string;
-        media[uid] = { microphone: !!peer.data.mediaState?.payload.microphone, camera: !!peer.data.mediaState?.payload.camera, sharing: !!peer.data.screenState?.payload.sharing };
-      }
-    }
-  }
-  const revision = ((socket.data.mediaSnapshotRevision as number | undefined) ?? 0) + 1;
-  socket.data.mediaSnapshotRevision = revision;
-  return { roomId, sessions, media, revision, selfSessionId: socket.data.mediaSessionId as string };
-}
-
-function announceParticipant(socket: Socket, roomId: string): void {
-  const userId = socket.data.user.uid as string;
-  const authorName = (socket.data.authorName as string | null | undefined) ?? null;
-  const { participants, participantNames } = roomParticipantDirectory(socket, roomId, socket.id);
-  announceMediaSnapshot(socket, roomId);
-  if (!participants.includes(userId)) {
-    participants.push(userId);
-    participantNames[userId] = authorName;
-    socket.to(roomId).emit('room:participant-joined', { userId, authorName });
-  }
-  socket.emit('room:media-snapshot', mediaSessionSnapshot(socket, roomId));
-          socket.emit('room:joined', { roomId, participants, participantNames });
-}
-
-function announceMediaSnapshot(socket: Socket, roomId: string): void {
-  const seen = new Set<string>();
-  for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
-    if (id === socket.id) continue;
-    const peer = socket.nsp.sockets.get(id);
-    const uid = peer?.data?.user?.uid;
-    if (!peer?.connected || peer.data.roomId !== roomId || typeof uid !== 'string' || seen.has(uid)) continue;
-    seen.add(uid);
-    const current = aggregateUserMedia(socket, roomId, uid);
-    if (current.media) socket.emit('media:state', { fromUserId: uid, payload: current.media });
-    if (current.screen) socket.emit('screen:state', { fromUserId: uid, payload: current.screen });
-  }
-}
-
-function aggregateUserMedia(socket: Socket, roomId: string, uid: string): {
-  media?: { microphone: boolean; camera: boolean };
-  screen?: { sharing: boolean };
-} {
-  let media: { microphone: boolean; camera: boolean } | undefined;
-  let screen: { sharing: boolean } | undefined;
-  for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
-    const peer = socket.nsp.sockets.get(id);
-    if (!peer?.connected || peer.data.roomId !== roomId || peer.data.user?.uid !== uid) continue;
-    if (peer.data.mediaSessionId !== mediaSessionSnapshot(socket, roomId).sessions[uid]) continue;
-    const generation = peer.data.roomGeneration as number | undefined;
-    const mediaState = peer.data.mediaState as { generation: number; payload: { microphone: boolean; camera: boolean } } | undefined;
-    const screenState = peer.data.screenState as { generation: number; payload: { sharing: boolean } } | undefined;
-    if (mediaState && mediaState.generation === generation) {
-      media = { ...mediaState.payload, microphone: Boolean(media?.microphone || mediaState.payload.microphone),
-        camera: Boolean(media?.camera || mediaState.payload.camera) };
-    }
-    if (screenState && screenState.generation === generation) {
-      screen = { ...screenState.payload, sharing: Boolean(screen?.sharing || screenState.payload.sharing) };
-    }
-  }
-  return { media, screen };
-}
-
-function announceRemainingMedia(socket: Socket, roomId: string): void {
-  const uid = socket.data.user.uid as string;
-  if (!isUserInRoom(socket.nsp.server, roomId, uid)) return;
-  const current = aggregateUserMedia(socket, roomId, uid);
-  socket.nsp.to(roomId).emit('media:state', { fromUserId: uid,
-    payload: current.media ?? { microphone: false, camera: false } });
-  socket.nsp.to(roomId).emit('screen:state', { fromUserId: uid,
-    payload: current.screen ?? { sharing: false } });
-}
-
-function notifyParticipantLeft(socket: Socket, roomId: string): void {
-  const userId = socket.data.user.uid as string;
-  if (!roomParticipantDirectory(socket, roomId, socket.id).participants.includes(userId)) {
-    socket.to(roomId).emit('room:participant-left', { userId });
-  }
-}
-
-function isUserInRoom(io: Server, roomId: string, uid: string): boolean {
-  for (const id of io.sockets.adapter.rooms.get(roomId) ?? []) {
-    const target = io.sockets.sockets.get(id);
-    if (target?.connected && target.data.roomId === roomId && target.data.user?.uid === uid) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function leaveRoom(socket: Socket, detachWatcher?: () => void): Promise<string | undefined> {
+async function leaveRoom(socket: Socket, roomPresence: ReturnType<typeof createRoomMediaPresence>, detachWatcher?: () => void): Promise<string | undefined> {
   const roomId = socket.data.roomId as string | undefined;
   const sessionId = socket.data.mediaSessionId as string | undefined;
   if (roomId && sessionId) {
@@ -659,8 +513,8 @@ async function leaveRoom(socket: Socket, detachWatcher?: () => void): Promise<st
   delete socket.data.roomId;
   await socket.leave(roomId);
   // No protected action may resume after a disconnect. Cleanup itself is unconditional.
-  if (socket.connected) notifyParticipantLeft(socket, roomId);
-  announceRemainingMedia(socket, roomId);
+  if (socket.connected) roomPresence.notifyParticipantLeft(socket, roomId);
+  roomPresence.announceRemainingMedia(socket, roomId);
   return roomId;
 }
 

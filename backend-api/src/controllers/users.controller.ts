@@ -2,18 +2,13 @@ import type { RequestHandler } from 'express';
 import { getFirebaseAuth } from '../config/firebase';
 import { AppError } from '../middleware/errors';
 import { emailChangeSchema, userBodySchema, userPatchSchema } from '../validators/user.validator';
-import { createUserProfile, getUserProfile, syncUserEmailFromAuth, updateUserProfile, validateEmailChangeEligibility } from '../services/users.service';
+import { createUserProfile, getUserProfileAndSyncEmail, updateUserProfile, validateEmailChangeEligibility } from '../services/users.service';
 import { getAccountDeletionStatus, requestAccountDeletion } from '../services/account-deletion.service';
 
 export const getMe: RequestHandler = async (request, response) => {
   if (!request.user) throw new AppError(401, 'AUTH_REQUIRED', 'Se requiere autenticación.');
   response.setHeader('Cache-Control', 'no-store');
-  const current = await getUserProfile(request.user);
-  const data = current.profileStatus === 'complete' && current.profile && request.user.email
-    && typeof current.profile.email === 'string'
-    && request.user.email.trim().toLowerCase() !== current.profile.email.toLowerCase()
-    ? await syncUserEmailFromAuth(request.user, current)
-    : current;
+  const data = await getUserProfileAndSyncEmail(request.user);
   if (!response.destroyed) response.json({ success: true, data });
 };
 

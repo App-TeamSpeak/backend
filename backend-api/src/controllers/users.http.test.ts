@@ -32,10 +32,11 @@ describe('authenticated user profile HTTP contracts', () => {
     expect((await post().send(body)).body.code).toBe('AUTH_UNAVAILABLE');
   });
   it.each([data, { uid: 'uid-1', profileStatus: 'incomplete', profile: null }])('returns authenticated profile state', async (state) => {
-    mocks.getUserProfile.mockResolvedValue(state);
+    mocks.getUserProfileAndSyncEmail.mockResolvedValue(state);
     const response = await request(app).get('/api/users/me').set('Authorization', 'Bearer test-token');
     expect(response.status).toBe(200); expect(response.body).toEqual({ success: true, data: state });
     expect(response.headers['cache-control']).toBe('no-store');
+    expect(mocks.getUserProfileAndSyncEmail).toHaveBeenCalledWith({ uid: 'uid-1', email: 'ana@example.com' });
   });
   it.each([true, false])('returns correct creation/idempotency status (%s)', async (created) => {
     mocks.createUserProfile.mockResolvedValue({ created, data });
@@ -59,7 +60,7 @@ describe('authenticated user profile HTTP contracts', () => {
     expect(response.status).toBe(400); expect(response.body.code).toBe('INVALID_JSON');
   });
   it('handles Firestore read errors', async () => {
-    mocks.getUserProfile.mockRejectedValue(new AppError(503, 'FIRESTORE_UNAVAILABLE', 'No disponible.'));
+    mocks.getUserProfileAndSyncEmail.mockRejectedValue(new AppError(503, 'FIRESTORE_UNAVAILABLE', 'No disponible.'));
     const response = await request(app).get('/api/users/me').set('Authorization', 'Bearer test-token');
     expect(response.status).toBe(503);
   });
