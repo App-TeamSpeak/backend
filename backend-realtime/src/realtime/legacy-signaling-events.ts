@@ -10,12 +10,12 @@ export function registerLegacySignalingEvents(
   io: Server,
   socket: Socket,
   roomPresence: RoomMediaPresence,
-  isAvailable: () => boolean,
+  canSignal: () => boolean,
 ) {
   for (const event of ['webrtc:offer', 'webrtc:answer', 'webrtc:ice-candidate', 'webrtc:ice-restart-request']) {
     socket.on(event, (payload: unknown, ack?: Ack) => {
       const roomId = socket.data.roomId as string | undefined;
-      const allowed = socket.connected && isAvailable();
+      const allowed = socket.connected && canSignal();
       if (!allowed) { report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
       if (!roomId || !socket.rooms.has(roomId)) { report(socket, 'ROOM_ACCESS_DENIED', ack); return; }
       const toUserId = field(payload, 'toUserId');
