@@ -1,16 +1,17 @@
 import request from 'supertest';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AppError } from './errors';
-const mocks = vi.hoisted(() => ({ verify: vi.fn(), active: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn() }));
+const mocks = vi.hoisted(() => ({ verify: vi.fn(), active: vi.fn(), get: vi.fn(), getAndSync: vi.fn(), create: vi.fn(), update: vi.fn() }));
 vi.mock('../config/firebase', () => ({ getFirebaseAuth: () => ({ verifyIdToken: mocks.verify }) }));
 vi.mock('../services/account-state.service', () => ({ ensureAccountActive: mocks.active }));
-vi.mock('../services/users.service', () => ({ getUserProfile: mocks.get, createUserProfile: mocks.create, updateUserProfile: mocks.update }));
+vi.mock('../services/users.service', () => ({ getUserProfile: mocks.get, getUserProfileAndSyncEmail: mocks.getAndSync, createUserProfile: mocks.create, updateUserProfile: mocks.update }));
 import { app } from '../app';
 import { requireVerifiedEmail } from './email-verified';
 beforeEach(() => {
   vi.resetAllMocks(); mocks.verify.mockResolvedValue({ uid: 'fixture', email: 'fixture@example.invalid', email_verified: false });
   mocks.active.mockResolvedValue(undefined);
   mocks.get.mockResolvedValue({ uid: 'fixture', profileStatus: 'incomplete', profile: null });
+  mocks.getAndSync.mockResolvedValue({ uid: 'fixture', profileStatus: 'incomplete', profile: null });
   mocks.create.mockResolvedValue({ created: true, data: { uid: 'fixture', profileStatus: 'complete' } });
   mocks.update.mockResolvedValue({ uid: 'fixture', profileStatus: 'complete' });
 });

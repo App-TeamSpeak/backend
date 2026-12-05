@@ -1,15 +1,16 @@
 import request from 'supertest';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { AppError } from './errors';
-const mocks = vi.hoisted(() => ({ verify: vi.fn(), active: vi.fn(), get: vi.fn(), update: vi.fn() }));
+const mocks = vi.hoisted(() => ({ verify: vi.fn(), active: vi.fn(), get: vi.fn(), getAndSync: vi.fn(), update: vi.fn() }));
 vi.mock('../config/firebase', () => ({ getFirebaseAuth: () => ({ verifyIdToken: mocks.verify }) }));
 vi.mock('../services/account-state.service', () => ({ ensureAccountActive: mocks.active }));
-vi.mock('../services/users.service', () => ({ getUserProfile: mocks.get, updateUserProfile: mocks.update }));
+vi.mock('../services/users.service', () => ({ getUserProfile: mocks.get, getUserProfileAndSyncEmail: mocks.getAndSync, updateUserProfile: mocks.update }));
 import { app } from '../app';
 import { requireCompleteProfile } from './complete-profile';
 beforeEach(() => {
   vi.resetAllMocks(); mocks.verify.mockResolvedValue({ uid: 'trusted', email_verified: true });
   mocks.active.mockResolvedValue(undefined); mocks.get.mockResolvedValue({ profileStatus: 'incomplete', profile: null });
+  mocks.getAndSync.mockResolvedValue({ uid: 'trusted', profileStatus: 'incomplete', profile: null });
   mocks.update.mockResolvedValue({ uid: 'trusted', profileStatus: 'complete' });
 });
 it('fails closed without an authenticated identity', async () => {
