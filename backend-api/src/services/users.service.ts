@@ -8,6 +8,7 @@ import { emailChangeSchema, userBodySchema, userPatchSchema, type EmailChangeBod
 import { assertNoAccountDeletion, ensureAccountActive } from './account-state.service';
 import { getFirestoreCollections, withFirestore } from './firestore.service';
 import type { UserDocument } from './firestore.documents';
+import { isTransientFirebaseAuthError } from '../utils/firebase-auth-errors';
 
 export interface UserIdentity { uid: string; email?: string }
 const storedFields = {
@@ -158,11 +159,6 @@ export async function updateUserProfile(identity: UserIdentity, input: UserPatch
   }, db);
 }
 
-function isAuthTransientError(error: unknown): boolean {
-  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
-  return new Set<unknown>(['app/network-error', 'app/network-timeout', 'auth/network-request-failed', 'auth/too-many-requests', 'auth/quota-exceeded']).has(code);
-}
-
 export async function syncUserEmailFromAuth(
   identity: UserIdentity,
   state: Awaited<ReturnType<typeof getUserProfile>>,
@@ -180,7 +176,7 @@ export async function syncUserEmailFromAuth(
   let authUser;
   try { authUser = await firebaseAuth.getUser(identity.uid); }
   catch (error) {
-    if (isAuthTransientError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
+    if (isTransientFirebaseAuthError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
     return state;
   }
 
@@ -234,7 +230,7 @@ export async function validateEmailChangeEligibility(
   catch (error) {
     const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
     if (code === 'auth/user-not-found') throw new AppError(401, 'AUTH_USER_DELETED', 'La cuenta ya no existe en Authentication.');
-    if (isAuthTransientError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
+    if (isTransientFirebaseAuthError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
     throw new AppError(500, 'INTERNAL_ERROR', 'No se pudo verificar la identidad en Authentication.');
   }
 
@@ -257,7 +253,7 @@ export async function validateEmailChangeEligibility(
     if (error instanceof AppError) throw error;
     const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
     if (code !== 'auth/user-not-found') {
-      if (isAuthTransientError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
+      if (isTransientFirebaseAuthError(error)) throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
       throw new AppError(500, 'INTERNAL_ERROR', 'No se pudo comprobar la disponibilidad del correo.');
     }
   }

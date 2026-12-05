@@ -3,7 +3,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ getAuth: vi.fn(), verify: vi.fn(), active: vi.fn(), profile: vi.fn() }));
 vi.mock('../config/firebase', () => ({ getFirebaseAuth: mocks.getAuth }));
 vi.mock('../services/account-state.service', () => ({ ensureAccountActive: mocks.active }));
-vi.mock('../services/users.service', () => ({ getUserProfile: mocks.profile }));
+vi.mock('../services/users.service', () => ({ getUserProfileAndSyncEmail: mocks.profile }));
 import { app } from '../app';
 beforeEach(() => {
   vi.resetAllMocks(); mocks.getAuth.mockReturnValue({ verifyIdToken: mocks.verify });

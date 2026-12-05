@@ -3,7 +3,7 @@ import type { Auth } from 'firebase-admin/auth';
 import { Timestamp, type DocumentReference, type Firestore } from 'firebase-admin/firestore';
 import { getFirebaseAuth } from '../config/firebase';
 import { assertDeletionTestEnvironment, deletionTestProject } from '../config/deletion-test';
-import { isTransientAuthError } from '../middleware/auth';
+import { isTransientFirebaseAuthError } from '../utils/firebase-auth-errors';
 import { AppError } from '../middleware/errors';
 import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, getRoomPresenceCollection, withFirestore } from './firestore.service';
 import { parseAccountDeletion, readDeletionResources, assertOwnedReservation, deletionInconsistent } from './account-deletion.data';
@@ -275,7 +275,7 @@ export async function runAccountDeletionWithLease(
       return 'completed';
     } catch (error) {
       if (error instanceof LeaseLostError) return 'pending';
-      const transient = isTransientAuthError(error) || (error instanceof AppError && error.statusCode === 503)
+      const transient = isTransientFirebaseAuthError(error) || (error instanceof AppError && error.statusCode === 503)
         || [4, 8, 10, 14, 'deadline-exceeded', 'resource-exhausted', 'aborted', 'unavailable'].includes(
           typeof error === 'object' && error !== null && 'code' in error ? (error as { code: unknown }).code as never : undefined as never,
         );

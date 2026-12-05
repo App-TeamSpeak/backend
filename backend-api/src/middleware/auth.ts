@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from './errors';
 import { getFirebaseAuth } from '../config/firebase';
+import { isTransientFirebaseAuthError } from '../utils/firebase-auth-errors';
 
 declare global {
   namespace Express {
@@ -16,25 +17,12 @@ declare global {
   }
 }
 
-const transientAuthCodes = new Set<unknown>([
-  'app/network-error',
-  'app/network-timeout',
-  'auth/network-request-failed',
-  'auth/too-many-requests',
-  'auth/quota-exceeded',
-]);
-
 const revocationErrorCodes: Record<string, string> = {
   'auth/id-token-expired': 'AUTH_EXPIRED',
   'auth/id-token-revoked': 'AUTH_REVOKED',
   'auth/user-disabled': 'AUTH_USER_DISABLED',
   'auth/user-not-found': 'AUTH_USER_DELETED',
 };
-
-export function isTransientAuthError(error: unknown): boolean {
-  const code = typeof error === 'object' && error !== null && 'code' in error ? error.code : undefined;
-  return transientAuthCodes.has(code);
-}
 
 async function authenticateRequest(
   request: Request,
@@ -83,7 +71,7 @@ async function authenticateRequest(
     if (options.checkRevoked && typeof code === 'string' && Object.hasOwn(revocationErrorCodes, code)) {
       throw new AppError(401, revocationErrorCodes[code], 'La sesión actual no permite autorizar la solicitud.');
     }
-    if (transientAuthCodes.has(code)) {
+    if (isTransientFirebaseAuthError(error)) {
       throw new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.');
     }
     throw new AppError(401, 'AUTH_INVALID', 'El token de autenticación no es válido.');
