@@ -247,8 +247,8 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           if (!socket.data.roomWatcher) {
             attachRoomWatcher(roomId, (socket.data.roomGeneration as number | undefined) ?? 0);
           }
-          roomPresence.announceMediaSnapshot(socket, roomId);
-          socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId));
+          const mediaState = roomPresence.announceMediaSnapshot(socket, roomId);
+          socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
           socket.emit('room:joined', { roomId, ...roomPresence.participantDirectory(socket, roomId) });
           if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
           appliedTransitionRevision = Math.max(appliedTransitionRevision, receivedRevision);
@@ -302,8 +302,9 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     socket.on('room:media-sync', () => {
       const roomId = socket.data.roomId as string | undefined;
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
-        socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId));
-        roomPresence.announceMediaSnapshot(socket, roomId);
+        const mediaState = roomPresence.readSnapshotState(socket, roomId);
+        socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
+        roomPresence.announceMediaSnapshot(socket, roomId, mediaState);
       }
     });
     // Legacy ICE signaling avoids per-packet Firebase reads and retains the account/room authorization gates.

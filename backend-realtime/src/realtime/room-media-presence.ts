@@ -1,6 +1,31 @@
 import type { Server, Socket } from 'socket.io';
 
 export function createRoomMediaPresence(io: Server) {
+  type MediaSnapshotState = {
+    members: Set<string>;
+    sessions: Record<string, string>;
+    media: Record<string, { microphone: boolean; camera: boolean; sharing: boolean }>;
+  };
+  type Aggregate = {
+    media?: { microphone: boolean; camera: boolean };
+    screen?: { sharing: boolean };
+  };
+
+  function mergePeerMedia(aggregate: Aggregate, peer: Socket) {
+    const generation = peer.data.roomGeneration as number | undefined;
+    const mediaState = peer.data.mediaState as { generation: number; payload: { microphone: boolean; camera: boolean } } | undefined;
+    const screenState = peer.data.screenState as { generation: number; payload: { sharing: boolean } } | undefined;
+    if (mediaState && mediaState.generation === generation) {
+      aggregate.media = { ...mediaState.payload,
+        microphone: Boolean(aggregate.media?.microphone || mediaState.payload.microphone),
+        camera: Boolean(aggregate.media?.camera || mediaState.payload.camera) };
+    }
+    if (screenState && screenState.generation === generation) {
+      aggregate.screen = { ...screenState.payload,
+        sharing: Boolean(aggregate.screen?.sharing || screenState.payload.sharing) };
+    }
+  }
+
   function participantDirectory(socket: Socket, roomId: string, excludeSocketId?: string) {
     const participants: string[] = [];
     const participantNames: Record<string, string | null> = {};
@@ -22,10 +47,11 @@ export function createRoomMediaPresence(io: Server) {
     return { participants, participantNames };
   }
 
-  function snapshot(socket: Socket, roomId: string) {
+  function readSnapshotState(socket: Socket, roomId: string): MediaSnapshotState {
+    const members = socket.nsp.adapter.rooms.get(roomId) ?? new Set<string>();
     const sessions: Record<string, string> = {};
     const media: Record<string, { microphone: boolean; camera: boolean; sharing: boolean }> = {};
-    for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
+    for (const id of members) {
       const peer = socket.nsp.sockets.get(id);
       if (peer?.connected && peer.data.roomId === roomId && peer.data.mediaSessionId) {
         const uid = peer.data.user.uid as string;
@@ -39,57 +65,67 @@ export function createRoomMediaPresence(io: Server) {
         }
       }
     }
+    return { members, sessions, media };
+  }
+
+  function aggregateAll(socket: Socket, roomId: string, state: MediaSnapshotState) {
+    const aggregates = new Map<string, Aggregate>();
+    for (const id of state.members) {
+      const peer = socket.nsp.sockets.get(id);
+      const uid = peer?.data?.user?.uid;
+      if (!peer?.connected || peer.data.roomId !== roomId || typeof uid !== 'string'
+        || peer.data.mediaSessionId !== state.sessions[uid]) continue;
+      let aggregate = aggregates.get(uid);
+      if (!aggregate) { aggregate = {}; aggregates.set(uid, aggregate); }
+      mergePeerMedia(aggregate, peer);
+    }
+    return aggregates;
+  }
+
+  function snapshot(socket: Socket, roomId: string, state = readSnapshotState(socket, roomId)) {
     const revision = ((socket.data.mediaSnapshotRevision as number | undefined) ?? 0) + 1;
     socket.data.mediaSnapshotRevision = revision;
-    return { roomId, sessions, media, revision, selfSessionId: socket.data.mediaSessionId as string };
+    return { roomId, sessions: state.sessions, media: state.media, revision, selfSessionId: socket.data.mediaSessionId as string };
   }
 
-  function aggregate(socket: Socket, roomId: string, uid: string) {
-    let media: { microphone: boolean; camera: boolean } | undefined;
-    let screen: { sharing: boolean } | undefined;
-    for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
+  function aggregate(socket: Socket, roomId: string, uid: string, state = readSnapshotState(socket, roomId)) {
+    const aggregate: Aggregate = {};
+    for (const id of state.members) {
       const peer = socket.nsp.sockets.get(id);
-      if (!peer?.connected || peer.data.roomId !== roomId || peer.data.user?.uid !== uid) continue;
-      if (peer.data.mediaSessionId !== snapshot(socket, roomId).sessions[uid]) continue;
-      const generation = peer.data.roomGeneration as number | undefined;
-      const mediaState = peer.data.mediaState as { generation: number; payload: { microphone: boolean; camera: boolean } } | undefined;
-      const screenState = peer.data.screenState as { generation: number; payload: { sharing: boolean } } | undefined;
-      if (mediaState && mediaState.generation === generation) {
-        media = { ...mediaState.payload, microphone: Boolean(media?.microphone || mediaState.payload.microphone),
-          camera: Boolean(media?.camera || mediaState.payload.camera) };
-      }
-      if (screenState && screenState.generation === generation) {
-        screen = { ...screenState.payload, sharing: Boolean(screen?.sharing || screenState.payload.sharing) };
-      }
+      if (!peer?.connected || peer.data.roomId !== roomId || peer.data.user?.uid !== uid
+        || peer.data.mediaSessionId !== state.sessions[uid]) continue;
+      mergePeerMedia(aggregate, peer);
     }
-    return { media, screen };
+    return { media: aggregate.media, screen: aggregate.screen };
   }
 
-  function announceMediaSnapshot(socket: Socket, roomId: string): void {
+  function announceMediaSnapshot(socket: Socket, roomId: string, state = readSnapshotState(socket, roomId)) {
+    const aggregates = aggregateAll(socket, roomId, state);
     const seen = new Set<string>();
-    for (const id of socket.nsp.adapter.rooms.get(roomId) ?? []) {
+    for (const id of state.members) {
       if (id === socket.id) continue;
       const peer = socket.nsp.sockets.get(id);
       const uid = peer?.data?.user?.uid;
       if (!peer?.connected || peer.data.roomId !== roomId || typeof uid !== 'string' || seen.has(uid)) continue;
       seen.add(uid);
-      const current = aggregate(socket, roomId, uid);
+      const current = aggregates.get(uid) ?? {};
       if (current.media) socket.emit('media:state', { fromUserId: uid, payload: current.media });
       if (current.screen) socket.emit('screen:state', { fromUserId: uid, payload: current.screen });
     }
+    return state;
   }
 
   function announceParticipant(socket: Socket, roomId: string): void {
     const userId = socket.data.user.uid as string;
     const authorName = (socket.data.authorName as string | null | undefined) ?? null;
     const { participants, participantNames } = participantDirectory(socket, roomId, socket.id);
-    announceMediaSnapshot(socket, roomId);
+    const state = announceMediaSnapshot(socket, roomId);
     if (!participants.includes(userId)) {
       participants.push(userId);
       participantNames[userId] = authorName;
       socket.to(roomId).emit('room:participant-joined', { userId, authorName });
     }
-    socket.emit('room:media-snapshot', snapshot(socket, roomId));
+    socket.emit('room:media-snapshot', snapshot(socket, roomId, state));
     socket.emit('room:joined', { roomId, participants, participantNames });
   }
 
@@ -118,6 +154,6 @@ export function createRoomMediaPresence(io: Server) {
     return false;
   }
 
-  return { participantDirectory, snapshot, aggregate, announceMediaSnapshot, announceParticipant,
+  return { participantDirectory, readSnapshotState, snapshot, aggregate, announceMediaSnapshot, announceParticipant,
     announceRemainingMedia, notifyParticipantLeft, isUserInRoom };
 }
