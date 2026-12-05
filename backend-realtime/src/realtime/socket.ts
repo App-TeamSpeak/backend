@@ -6,12 +6,15 @@ import { env, getWebRtcIceServers } from '../config/env';
 import { FirebaseConfigurationError } from '../config/firebase';
 import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
-import { ensureRoomAccessible, persistRoomMessage, RoomChatError, syncRoomPresence, watchRoomAccess } from '../services/room-chat.service';
+import { ensureRoomAccessible, RoomChatError, syncRoomPresence, watchRoomAccess } from '../services/room-chat.service';
 import { disconnectMeteredRoomSession } from '../services/metered-realtime.service';
 import { setMediaSessionServer } from './media-session-access';
 import { revokeMediaSessionLease } from '../services/media-session-lease.service';
 import { createRoomMediaPresence } from './room-media-presence';
 import { isValidSignal } from './signaling-validation';
+import { field, report, type Ack, type Code } from './event-protocol';
+import { registerRoomChatEvents } from './room-chat-events';
+import { registerRoomMediaStateEvents } from './room-media-state-events';
 
 const lifecycles = new WeakMap<Server, { stop(): void; drain(): Promise<void> }>();
 export function getRealtimeLifecycle(io: Server) {
@@ -23,32 +26,7 @@ export function getRealtimeLifecycle(io: Server) {
 export const MAX_IN_FLIGHT_AUTHORIZATIONS_PER_SOCKET = 2;
 export const MAX_IN_FLIGHT_EVENT_AUTHORIZATIONS_PER_SERVER = 64;
 
-const messages = {
-  AUTHORIZATION_BUSY: 'Hay demasiadas autorizaciones pendientes. Inténtalo más tarde.',
-  AUTH_REQUIRED: 'Se requiere autenticación.',
-  PROFILE_INCOMPLETE: 'Completa tu perfil y selecciona un username antes de acceder.',
-  PROFILE_INCONSISTENT: 'El perfil requiere revisión.',
-  EMAIL_NOT_VERIFIED: 'Verifica tu correo y actualiza el ID token para acceder.',
-  AUTH_INVALID: 'La autenticación no es válida.',
-  ACCOUNT_UNAVAILABLE: 'La cuenta no puede realizar esta operación.',
-  AUTHORIZATION_UNAVAILABLE: 'No se pudo comprobar la autorización.',
-  ROOM_ID_REQUIRED: 'roomId es obligatorio.',
-  ROOM_ID_INVALID: 'Ingresa un identificador de sala válido.',
-  ROOM_NOT_FOUND: 'La sala no existe.',
-  ROOM_ACCESS_DENIED: 'No tienes acceso a esta sala.',
-  MESSAGE_INVALID: 'El mensaje no es válido.',
-  EVENT_FAILED: 'No se pudo completar el evento.',
-};
-type Code = keyof typeof messages;
-type Ack = (result: { ok: boolean; error?: { code: Code; message: string } }) => void;
 const codeFor = (error: unknown): Code => error instanceof AccountAuthorizationError || error instanceof ProfileAuthorizationError ? error.code : 'AUTHORIZATION_UNAVAILABLE';
-const field = (payload: unknown, key: string): unknown =>
-  typeof payload === 'object' && payload !== null && !Array.isArray(payload) ? (payload as Record<string, unknown>)[key] : undefined;
-function report(socket: Socket, code: Code, ack?: Ack) {
-  const error = { code, message: messages[code] };
-  socket.emit('error:message', error);
-  ack?.({ ok: false, error });
-}
 
 export function createRealtimeServer(httpServer: HttpServer): Server {
   const corsOrigin = env.CORS_ORIGINS.length ? env.CORS_ORIGINS : env.NODE_ENV === 'production' ? false : true;
@@ -320,50 +298,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       }
       finally { release(); }
     }, () => ++transitionRevision);
-    protect('chat:send', async (payload, allowed, ack, receivedRoomGeneration) => {
-      // Bind the send to the room active when the event arrived, before authorization.
-      if (socket.data.roomGeneration !== receivedRoomGeneration) {
-        report(socket, 'ROOM_ACCESS_DENIED', ack);
-        return;
-      }
-      const value = field(payload, 'text');
-      const message = typeof value === 'string' ? value.trim() : '';
-      const roomId = socket.data.roomId as string | undefined;
-      const generation = socket.data.roomGeneration as number | undefined;
-      if (!roomId || !message || message.length > 2000) { report(socket, 'MESSAGE_INVALID', ack); return; }
-      try {
-        await ensureRoomAccessible(roomId, socket.data.user.uid);
-      } catch (error) {
-        const code = error instanceof RoomChatError ? error.code : 'AUTHORIZATION_UNAVAILABLE';
-        if (code === 'ROOM_NOT_FOUND' || code === 'ROOM_ACCESS_DENIED') {
-          revokeRoomAccess(roomId, generation ?? 0, code);
-        }
-        report(socket, code, ack);
-        return;
-      }
-      if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
-        report(socket, 'ROOM_ACCESS_DENIED', ack);
-        return;
-      }
-      try {
-        const saved = await persistRoomMessage(roomId, socket.data.user.uid, message);
-        if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
-          report(socket, 'ROOM_ACCESS_DENIED', ack);
-          return;
-        }
-        io.to(roomId).emit('chat:message', {
-          ...saved,
-          authorName: (socket.data.authorName as string | null | undefined) ?? null,
-        });
-        ack?.({ ok: true });
-      } catch (error) {
-        const code = error instanceof RoomChatError ? error.code : 'EVENT_FAILED';
-        if (code === 'ROOM_NOT_FOUND' || code === 'ROOM_ACCESS_DENIED') {
-          revokeRoomAccess(roomId, generation ?? 0, code);
-        }
-        report(socket, code, ack);
-      }
-    });
+    registerRoomChatEvents(socket, io, protect, revokeRoomAccess);
     socket.on('room:media-sync', () => {
       const roomId = socket.data.roomId as string | undefined;
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
@@ -450,38 +385,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         ack?.({ ok: true });
       });
     }
-    for (const event of ['media:state', 'screen:state']) {
-      let revision = 0;
-      protect(event, (payload, allowed, ack, receivedRoomGeneration, receivedRevision) => {
-        const roomId = socket.data.roomId as string | undefined;
-        const generation = receivedRoomGeneration;
-        const expected = event === 'media:state' ? ['microphone', 'camera'] : ['sharing'];
-        const validPayload = payload && typeof payload === 'object' && !Array.isArray(payload)
-          && expected.every((key) => typeof field(payload, key) === 'boolean');
-        if (!roomId || !socket.rooms.has(roomId) || typeof generation !== 'number'
-          || socket.data.roomGeneration !== generation || !allowed()) {
-          report(socket, 'ROOM_ACCESS_DENIED', ack);
-          return;
-        }
-        if (roomPresence.snapshot(socket, roomId).sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
-          report(socket, 'ROOM_ACCESS_DENIED', ack); return;
-        }
-        if (!validPayload) { report(socket, 'EVENT_FAILED', ack); return; }
-        const previous = (event === 'media:state' ? socket.data.mediaState : socket.data.screenState) as
-          { generation: number; revision: number } | undefined;
-        if (previous?.generation === generation && previous.revision >= receivedRevision) {
-          ack?.({ ok: true });
-          return;
-        }
-        const state = { generation, revision: receivedRevision, payload };
-        if (event === 'media:state') socket.data.mediaState = state;
-        else socket.data.screenState = state;
-        const current = roomPresence.aggregate(socket, roomId, socket.data.user.uid);
-        socket.to(roomId).emit(event, { fromUserId: socket.data.user.uid, fromSessionId: socket.data.mediaSessionId,
-          payload: event === 'media:state' ? current.media : current.screen });
-        ack?.({ ok: true });
-      }, () => ++revision);
-    }
+    registerRoomMediaStateEvents(socket, protect, roomPresence);
     socket.on('disconnect', () => {
       // Socket.IO removes memberships itself. Notify using retained logical room ID.
       const roomId = socket.data.roomId as string | undefined;
