@@ -490,6 +490,10 @@ it('rejects a stale peer session without reporting lost room access or interrupt
   const current = { ...await signalFields(alice, 'carol', 'carol', carolOffer.connectionId), candidate };
   expect(await alice.request('webrtc:ice-candidate', current)).toEqual({ ok: true });
   expect(await carol.wait('webrtc:ice-candidate')).toMatchObject({ fromUserId: 'alice', payload: current });
+
+  // A caller that omitted its ACK still receives the original rejection.
+  alice.send('webrtc:ice-candidate', stale);
+  expect(await alice.wait('error:message')).toMatchObject({ code: 'ROOM_ACCESS_DENIED' });
 });
 
 it('still reports signaling denial when the sender has no room membership', async () => {

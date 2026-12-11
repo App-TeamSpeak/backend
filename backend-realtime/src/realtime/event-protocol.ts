@@ -36,6 +36,6 @@ export const field = (payload: unknown, key: string): unknown =>
 
 export function report(socket: Socket, code: Code, ack?: Ack, scope: 'connection' | 'request' = 'connection') {
   const error = { code, message: messages[code] };
-  if (scope === 'connection') socket.emit('error:message', error);
+  if (scope === 'connection' || !ack) socket.emit('error:message', error);
   ack?.({ ok: false, error });
 }
