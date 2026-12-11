@@ -62,6 +62,33 @@ async function establishOffer(alice: TestSocketClient, bob: TestSocketClient, to
   await bob.wait('webrtc:offer');
   return offer;
 }
+it('synchronizes complete media snapshots without replaying events that request another sync', async () => {
+  const alice = await connected('alice');
+  await alice.request('room:join', { roomId: 'bounded-media-sync' });
+  await alice.request('media:state', { microphone: true, camera: true });
+  await alice.request('screen:state', { sharing: true });
+  const bob = await connected('bob');
+  await bob.request('room:join', { roomId: 'bounded-media-sync' });
+  const initial = await bob.wait('room:media-snapshot');
+  await bob.wait('room:joined');
+  const before = bob.received.length;
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const nextSnapshot = bob.wait('room:media-snapshot');
+    bob.send('room:media-sync');
+    expect(await nextSnapshot).toMatchObject({
+      roomId: 'bounded-media-sync',
+      revision: initial.revision + attempt,
+      selfSessionId: initial.selfSessionId,
+      sessions: initial.sessions,
+      media: { alice: { microphone: true, camera: true, sharing: true } },
+    });
+  }
+  expect(await bob.request('chat:send', { text: 'transport barrier' })).toEqual({ ok: true });
+  expect(bob.received.slice(before).filter(([event]) => event === 'room:media-snapshot')).toHaveLength(3);
+  expect(bob.received.slice(before).filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([]);
+});
+
 it('rejects a missing token before registering protected handlers', async () => {
   const value = client({ uid: 'forged' }); expect(await value.wait('connect_error')).toMatchObject({ message: 'AUTH_REQUIRED' });
   expect(mocks.verifyToken).not.toHaveBeenCalled(); expect(io.sockets.sockets.size).toBe(0);

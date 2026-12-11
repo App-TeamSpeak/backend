@@ -304,7 +304,6 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
         const mediaState = roomPresence.readSnapshotState(socket, roomId);
         socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
-        roomPresence.announceMediaSnapshot(socket, roomId, mediaState);
       }
     });
     // Legacy ICE signaling avoids per-packet Firebase reads and retains the account/room authorization gates.
