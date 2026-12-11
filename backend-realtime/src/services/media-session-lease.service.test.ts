@@ -36,16 +36,6 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Metered session renewal lease', () => {
-  it('resumes only an active detached lease with its original proof', async () => {
-    fakeFirestore();
-    const input = { roomId: 'room-a', uid: 'uid-a', sessionId: 'socket-a:1', sessionProof: 'a'.repeat(64) };
-    await lease.authorizeMediaSessionLease({ ...input, socketOwner: true });
-    await expect(lease.canResumeMediaSessionLease(input)).resolves.toBe(true);
-    await expect(lease.canResumeMediaSessionLease({ ...input, sessionProof: 'b'.repeat(64) })).resolves.toBe(false);
-    record!.expiresAtMs = Date.now() - 1;
-    await expect(lease.canResumeMediaSessionLease(input)).resolves.toBe(false);
-  });
-
   it('allows renewal after Socket.IO disconnect only with the current scoped proof', async () => {
     const { transaction } = fakeFirestore();
     const input = { roomId: 'room-a', uid: 'uid-a', sessionId: 'socket-a:1', sessionProof: 'a'.repeat(64) };

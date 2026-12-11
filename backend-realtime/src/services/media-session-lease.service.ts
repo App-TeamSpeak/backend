@@ -37,29 +37,6 @@ function proofMatches(stored: string, received: string): boolean {
   return timingSafeEqual(Buffer.from(stored, 'hex'), Buffer.from(received, 'hex'));
 }
 
-/** Reuses the media identity only while its detached lease and proof are still valid. */
-export async function canResumeMediaSessionLease(input: {
-  roomId: string;
-  uid: string;
-  sessionId: string;
-  sessionProof: string;
-}): Promise<boolean> {
-  if (!/^[A-Za-z0-9:_-]{1,128}$/.test(input.sessionId) || !/^[a-f0-9]{64}$/.test(input.sessionProof)) return false;
-  try {
-    const db = getFirestoreDb();
-    const reference = db.collection(collectionName).doc(leaseDocumentId(input.roomId, input.uid));
-    const expectedProofHash = proofHash(input.roomId, input.uid, input.sessionId, input.sessionProof);
-    return await db.runTransaction(async transaction => {
-      const snapshot = await transaction.get(reference);
-      if (!snapshot.exists) return false;
-      const existing = snapshot.data() as LeaseRecord;
-      return existing.roomId === input.roomId && existing.uid === input.uid && existing.sessionId === input.sessionId
-        && existing.revokedAtMs === undefined && existing.expiresAtMs > Date.now()
-        && proofMatches(existing.proofHash, expectedProofHash);
-    });
-  } catch { return false; }
-}
-
 /** Authorizes initial ownership from Socket.IO, then renewals from a scoped lease. */
 export async function authorizeMediaSessionLease(input: {
   roomId: string;

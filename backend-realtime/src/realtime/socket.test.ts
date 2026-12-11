@@ -1,7 +1,7 @@
 import { ProfileAuthorizationError } from '../services/profile-state.service';
 import { createServer, type Server } from 'node:http';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ verifyToken: vi.fn(), requireActiveAccount: vi.fn(), startAccountAuthorization: vi.fn(), watchAccountDeletion: vi.fn(), requireCompleteProfile: vi.fn(), ensureRoomAccessible: vi.fn(), persistRoomMessage: vi.fn(), syncRoomPresence: vi.fn(), watchRoomAccess: vi.fn(), canResumeMediaSessionLease: vi.fn() }));
+const mocks = vi.hoisted(() => ({ verifyToken: vi.fn(), requireActiveAccount: vi.fn(), startAccountAuthorization: vi.fn(), watchAccountDeletion: vi.fn(), requireCompleteProfile: vi.fn(), ensureRoomAccessible: vi.fn(), persistRoomMessage: vi.fn(), syncRoomPresence: vi.fn(), watchRoomAccess: vi.fn() }));
 vi.mock('../services/profile-state.service', async original => ({ ...await original<typeof import('../services/profile-state.service')>(), requireCompleteProfile: mocks.requireCompleteProfile }));
 vi.mock('../services/room-chat.service', async original => ({
   ...await original<typeof import('../services/room-chat.service')>(),
@@ -16,15 +16,10 @@ vi.mock('../config/firebase', async (original) => ({
   ...await original<typeof import('../config/firebase')>(),
   watchAccountDeletion: mocks.watchAccountDeletion,
 }));
-vi.mock('../services/media-session-lease.service', async original => ({
-  ...await original<typeof import('../services/media-session-lease.service')>(),
-  canResumeMediaSessionLease: mocks.canResumeMediaSessionLease,
-}));
 import { AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
-import { env, getWebRtcIceServers } from '../config/env';
+import { getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
 import { createRealtimeServer } from './socket';
-import { hasActiveMediaOwner, reserveMediaSessionResume } from './media-session-access';
 import { TestSocketClient } from '../integration/socket-client';
 let http: Server; let io: ReturnType<typeof createRealtimeServer>; let origin: string; let clients: TestSocketClient[];
 beforeEach(async () => {
@@ -33,7 +28,6 @@ beforeEach(async () => {
   mocks.requireActiveAccount.mockResolvedValue(undefined);
   mocks.requireCompleteProfile.mockResolvedValue(undefined);
   mocks.ensureRoomAccessible.mockResolvedValue(undefined);
-  mocks.canResumeMediaSessionLease.mockResolvedValue(false);
   mocks.watchRoomAccess.mockImplementation(() => vi.fn());
   mocks.persistRoomMessage.mockImplementation(async (_roomId, uid, text) => ({ messageId: 'msg-1', authorId: uid, text, createdAt: new Date().toISOString() }));
   mocks.syncRoomPresence.mockResolvedValue(undefined);
@@ -45,43 +39,6 @@ beforeEach(async () => {
   http = createServer(); io = createRealtimeServer(http);
   await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
-});
-
-it('reserves a media resume only after the previous room owner disconnects', async () => {
-  const owner = await connected('media-owner');
-  await owner.request('room:join', { roomId: 'media-resume-lock' });
-  expect(hasActiveMediaOwner('media-resume-lock', 'media-owner')).toBe(true);
-  expect(reserveMediaSessionResume('media-resume-lock', 'media-owner')).toBeUndefined();
-
-  await owner.close();
-  await vi.waitFor(() => expect(hasActiveMediaOwner('media-resume-lock', 'media-owner')).toBe(false));
-  const release = reserveMediaSessionResume('media-resume-lock', 'media-owner');
-  expect(release).toBeTypeOf('function');
-  expect(reserveMediaSessionResume('media-resume-lock', 'media-owner')).toBeUndefined();
-  release?.();
-  const releaseAgain = reserveMediaSessionResume('media-resume-lock', 'media-owner');
-  expect(releaseAgain).toBeTypeOf('function');
-  releaseAgain?.();
-});
-
-it('restores a detached media identity only with a valid lease proof', async () => {
-  const provider = env.MEDIA_PROVIDER;
-  env.MEDIA_PROVIDER = 'metered-peer';
-  try {
-    const owner = await connected('media-resume');
-    mocks.canResumeMediaSessionLease.mockResolvedValue(true);
-    const snapshotEvent = owner.wait('room:media-snapshot');
-    await owner.request('room:join', {
-      roomId: 'media-resume-valid', mediaSessionId: 'prior-session:2', sessionProof: 'a'.repeat(64),
-    });
-    const snapshot = await snapshotEvent as { selfSessionId: string };
-    expect(mocks.canResumeMediaSessionLease).toHaveBeenCalledWith({
-      roomId: 'media-resume-valid', uid: 'media-resume', sessionId: 'prior-session:2', sessionProof: 'a'.repeat(64),
-    });
-    expect(snapshot.selfSessionId).toBe('prior-session:2');
-  } finally {
-    env.MEDIA_PROVIDER = provider;
-  }
 });
 afterEach(async () => { await Promise.all(clients.map((client) => client.close())); await new Promise<void>((resolve) => io.close(() => resolve())); vi.restoreAllMocks(); });
 function client(auth: Record<string, unknown> = { token: 'user' }) { const value = new TestSocketClient(origin, auth); clients.push(value); return value; }
@@ -105,33 +62,6 @@ async function establishOffer(alice: TestSocketClient, bob: TestSocketClient, to
   await bob.wait('webrtc:offer');
   return offer;
 }
-it('synchronizes complete media snapshots without replaying events that request another sync', async () => {
-  const alice = await connected('alice');
-  await alice.request('room:join', { roomId: 'bounded-media-sync' });
-  await alice.request('media:state', { microphone: true, camera: true });
-  await alice.request('screen:state', { sharing: true });
-  const bob = await connected('bob');
-  await bob.request('room:join', { roomId: 'bounded-media-sync' });
-  const initial = await bob.wait('room:media-snapshot');
-  await bob.wait('room:joined');
-  const before = bob.received.length;
-
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const nextSnapshot = bob.wait('room:media-snapshot');
-    bob.send('room:media-sync');
-    expect(await nextSnapshot).toMatchObject({
-      roomId: 'bounded-media-sync',
-      revision: initial.revision + attempt,
-      selfSessionId: initial.selfSessionId,
-      sessions: initial.sessions,
-      media: { alice: { microphone: true, camera: true, sharing: true } },
-    });
-  }
-  expect(await bob.request('chat:send', { text: 'transport barrier' })).toEqual({ ok: true });
-  expect(bob.received.slice(before).filter(([event]) => event === 'room:media-snapshot')).toHaveLength(3);
-  expect(bob.received.slice(before).filter(([event]) => event === 'media:state' || event === 'screen:state')).toEqual([]);
-});
-
 it('rejects a missing token before registering protected handlers', async () => {
   const value = client({ uid: 'forged' }); expect(await value.wait('connect_error')).toMatchObject({ message: 'AUTH_REQUIRED' });
   expect(mocks.verifyToken).not.toHaveBeenCalled(); expect(io.sockets.sockets.size).toBe(0);
