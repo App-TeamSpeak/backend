@@ -467,6 +467,37 @@ it('routes each signaling message only to its intended participant', async () =>
     .filter(([event]) => event === 'webrtc:offer')).toHaveLength(1);
 });
 
+it('rejects a stale peer session without reporting lost room access or interrupting another pair', async () => {
+  const alice = await connected('alice');
+  const bob = await connected('bob');
+  const carol = await connected('carol');
+  for (const participant of [alice, bob, carol]) await participant.request('room:join', { roomId: 'stale-peer-session' });
+
+  await establishOffer(alice, bob);
+  const previousBobSession = await signalFields(alice, 'bob', 'bob');
+  const carolOffer = await establishOffer(alice, carol, 'carol', 'independent-connection');
+  await bob.close();
+  await alice.wait('room:participant-left');
+  const rejoinedBob = await connected('bob');
+  await rejoinedBob.request('room:join', { roomId: 'stale-peer-session' });
+
+  const candidate = { candidate: 'candidate:1' };
+  const stale = { ...previousBobSession, candidate };
+  expect(await alice.request('webrtc:ice-candidate', stale)).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(alice.received.some(([event]) => event === 'error:message')).toBe(false);
+  expect(rejoinedBob.received.some(([event]) => event === 'webrtc:ice-candidate')).toBe(false);
+
+  const current = { ...await signalFields(alice, 'carol', 'carol', carolOffer.connectionId), candidate };
+  expect(await alice.request('webrtc:ice-candidate', current)).toEqual({ ok: true });
+  expect(await carol.wait('webrtc:ice-candidate')).toMatchObject({ fromUserId: 'alice', payload: current });
+});
+
+it('still reports signaling denial when the sender has no room membership', async () => {
+  const alice = await connected('alice');
+  expect(await alice.request('webrtc:offer', {})).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await alice.wait('error:message')).toMatchObject({ code: 'ROOM_ACCESS_DENIED' });
+});
+
 it('sends current camera and screen state to a participant who joins late', async () => {
   const alice = await connected('alice');
   await alice.request('room:join', { roomId: 'media-snapshot' });
