@@ -8,8 +8,8 @@ import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
 import { ensureRoomAccessible, RoomChatError, syncRoomPresence, watchRoomAccess } from '../services/room-chat.service';
 import { disconnectMeteredRoomSession } from '../services/metered-realtime.service';
-import { reserveMediaSessionResume, setMediaSessionServer } from './media-session-access';
-import { canResumeMediaSessionLease, revokeMediaSessionLease } from '../services/media-session-lease.service';
+import { setMediaSessionServer } from './media-session-access';
+import { revokeMediaSessionLease } from '../services/media-session-lease.service';
 import { createRoomMediaPresence } from './room-media-presence';
 import { field, report, type Ack, type Code } from './event-protocol';
 import { registerRoomChatEvents } from './room-chat-events';
@@ -215,7 +215,6 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       // Serialize room transitions; asynchronous adapters must not leave old memberships.
       const previous = transitions;
       let release!: () => void;
-      let releaseMediaResume: (() => void) | undefined;
       transitions = new Promise<void>((resolve) => { release = resolve; });
       await previous;
       try {
@@ -259,15 +258,6 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         const previousRoomId = await leaveRoom(socket, roomPresence, detachRoomWatcher);
         if (previousRoomId) schedulePresenceSync(previousRoomId, socket.data.user.uid);
         if (!allowed()) { report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
-        const requestedSessionId = field(payload, 'mediaSessionId');
-        const requestedProof = field(payload, 'sessionProof');
-        if (env.MEDIA_PROVIDER === 'metered-peer'
-          && typeof requestedSessionId === 'string' && typeof requestedProof === 'string') {
-          releaseMediaResume = reserveMediaSessionResume(roomId, socket.data.user.uid);
-        }
-        const canResume = Boolean(releaseMediaResume) && await canResumeMediaSessionLease({ roomId, uid: socket.data.user.uid,
-          sessionId: typeof requestedSessionId === 'string' ? requestedSessionId : '',
-          sessionProof: typeof requestedProof === 'string' ? requestedProof : '' });
         await socket.join(roomId);
         if (!allowed()) { await socket.leave(roomId); report(socket, 'ACCOUNT_UNAVAILABLE', ack); return; }
         if (receivedRevocationEpoch !== revocationEpoch) {
@@ -277,10 +267,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         }
         const generation = ((socket.data.roomGeneration as number | undefined) ?? 0) + 1;
         socket.data.roomId = roomId;
-        socket.data.mediaSessionId = canResume && typeof requestedSessionId === 'string'
-          ? requestedSessionId : `${socket.id}:${generation}`;
-        releaseMediaResume?.();
-        releaseMediaResume = undefined;
+        socket.data.mediaSessionId = `${socket.id}:${generation}`;
         socket.data.roomGeneration = generation;
         attachRoomWatcher(roomId, generation);
         if (socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
@@ -292,7 +279,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         schedulePresenceSync(roomId, socket.data.user.uid);
         appliedTransitionRevision = receivedRevision;
         ack?.({ ok: true });
-      } finally { releaseMediaResume?.(); release(); }
+      } finally { release(); }
     }, () => ++transitionRevision);
     let transitions = Promise.resolve();
     protect('room:leave', async (_payload, allowed, ack, _receivedRoomGeneration, receivedRevision) => {
@@ -317,6 +304,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
         const mediaState = roomPresence.readSnapshotState(socket, roomId);
         socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
+        roomPresence.announceMediaSnapshot(socket, roomId, mediaState);
       }
     });
     // Legacy ICE signaling avoids per-packet Firebase reads and retains the account/room authorization gates.
