@@ -1,7 +1,7 @@
 import { ProfileAuthorizationError } from '../services/profile-state.service';
 import { createServer, type Server } from 'node:http';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-const mocks = vi.hoisted(() => ({ verifyToken: vi.fn(), requireActiveAccount: vi.fn(), startAccountAuthorization: vi.fn(), watchAccountDeletion: vi.fn(), requireCompleteProfile: vi.fn(), ensureRoomAccessible: vi.fn(), persistRoomMessage: vi.fn(), syncRoomPresence: vi.fn(), watchRoomAccess: vi.fn() }));
+const mocks = vi.hoisted(() => ({ verifyToken: vi.fn(), requireActiveAccount: vi.fn(), startAccountAuthorization: vi.fn(), watchAccountDeletion: vi.fn(), requireCompleteProfile: vi.fn(), ensureRoomAccessible: vi.fn(), persistRoomMessage: vi.fn(), syncRoomPresence: vi.fn(), watchRoomAccess: vi.fn(), canResumeMediaSessionLease: vi.fn() }));
 vi.mock('../services/profile-state.service', async original => ({ ...await original<typeof import('../services/profile-state.service')>(), requireCompleteProfile: mocks.requireCompleteProfile }));
 vi.mock('../services/room-chat.service', async original => ({
   ...await original<typeof import('../services/room-chat.service')>(),
@@ -16,8 +16,12 @@ vi.mock('../config/firebase', async (original) => ({
   ...await original<typeof import('../config/firebase')>(),
   watchAccountDeletion: mocks.watchAccountDeletion,
 }));
+vi.mock('../services/media-session-lease.service', async original => ({
+  ...await original<typeof import('../services/media-session-lease.service')>(),
+  canResumeMediaSessionLease: mocks.canResumeMediaSessionLease,
+}));
 import { AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
-import { getWebRtcIceServers } from '../config/env';
+import { env, getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
 import { createRealtimeServer } from './socket';
 import { hasActiveMediaOwner, reserveMediaSessionResume } from './media-session-access';
@@ -29,6 +33,7 @@ beforeEach(async () => {
   mocks.requireActiveAccount.mockResolvedValue(undefined);
   mocks.requireCompleteProfile.mockResolvedValue(undefined);
   mocks.ensureRoomAccessible.mockResolvedValue(undefined);
+  mocks.canResumeMediaSessionLease.mockResolvedValue(false);
   mocks.watchRoomAccess.mockImplementation(() => vi.fn());
   mocks.persistRoomMessage.mockImplementation(async (_roomId, uid, text) => ({ messageId: 'msg-1', authorId: uid, text, createdAt: new Date().toISOString() }));
   mocks.syncRoomPresence.mockResolvedValue(undefined);
@@ -57,6 +62,26 @@ it('reserves a media resume only after the previous room owner disconnects', asy
   const releaseAgain = reserveMediaSessionResume('media-resume-lock', 'media-owner');
   expect(releaseAgain).toBeTypeOf('function');
   releaseAgain?.();
+});
+
+it('restores a detached media identity only with a valid lease proof', async () => {
+  const provider = env.MEDIA_PROVIDER;
+  env.MEDIA_PROVIDER = 'metered-peer';
+  try {
+    const owner = await connected('media-resume');
+    mocks.canResumeMediaSessionLease.mockResolvedValue(true);
+    const snapshotEvent = owner.wait('room:media-snapshot');
+    await owner.request('room:join', {
+      roomId: 'media-resume-valid', mediaSessionId: 'prior-session:2', sessionProof: 'a'.repeat(64),
+    });
+    const snapshot = await snapshotEvent as { selfSessionId: string };
+    expect(mocks.canResumeMediaSessionLease).toHaveBeenCalledWith({
+      roomId: 'media-resume-valid', uid: 'media-resume', sessionId: 'prior-session:2', sessionProof: 'a'.repeat(64),
+    });
+    expect(snapshot.selfSessionId).toBe('prior-session:2');
+  } finally {
+    env.MEDIA_PROVIDER = provider;
+  }
 });
 afterEach(async () => { await Promise.all(clients.map((client) => client.close())); await new Promise<void>((resolve) => io.close(() => resolve())); vi.restoreAllMocks(); });
 function client(auth: Record<string, unknown> = { token: 'user' }) { const value = new TestSocketClient(origin, auth); clients.push(value); return value; }
