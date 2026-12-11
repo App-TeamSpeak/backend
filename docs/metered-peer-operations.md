@@ -12,6 +12,16 @@ Metered's channel scope covers publish/subscribe, not direct `send`; the SDK nee
 
 Explicit leave, eviction, permission revocation, or a live room-access watcher uses Metered's documented `DELETE /v1/peers/:id` operation. If that request fails, revocation is best-effort and the failure is logged; a still-connected Metered peer relies on the 300-second JWT expiry, after which the SDK must obtain a newly authorized token. When Socket.IO is detached, access changes are discovered at the next refresh. The 330-second Firestore lease is a renewal window, not a remote revocation timer. The five-minute bound therefore depends on Metered enforcing JWT expiry on active connections.
 
+## Snapshot synchronization
+
+`room:media-sync` returns only a revisioned `room:media-snapshot`, which already
+contains every participant's microphone, camera, and screen state. It must not
+replay `media:state` or `screen:state`: session-aware clients request a fresh
+snapshot when those events arrive, so replaying them creates an unbounded
+request/response loop. With two stored media states, each sync would cause two
+more sync requests. Initial room admission still announces existing media, and
+actual media changes still broadcast their incremental events.
+
 ## Media performance
 
 The public MeteredPeer SDK API used here exposes stream/track publication and subscription, but no documented per-track bitrate or resolution cap. This integration leaves media quality selection to the SDK/browser and does not claim a multiparty capacity limit. MeteredPeer remains peer-to-peer; bandwidth and encoding load can grow with participant count. No Metered multiparty receive test has been run in this checkout.
