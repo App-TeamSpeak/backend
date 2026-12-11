@@ -34,8 +34,8 @@ export const field = (payload: unknown, key: string): unknown =>
     ? (payload as Record<string, unknown>)[key]
     : undefined;
 
-export function report(socket: Socket, code: Code, ack?: Ack) {
+export function report(socket: Socket, code: Code, ack?: Ack, scope: 'connection' | 'request' = 'connection') {
   const error = { code, message: messages[code] };
-  socket.emit('error:message', error);
+  if (scope === 'connection' || !ack) socket.emit('error:message', error);
   ack?.({ ok: false, error });
 }
