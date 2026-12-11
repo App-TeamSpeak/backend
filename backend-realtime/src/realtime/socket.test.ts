@@ -20,6 +20,7 @@ import { AccountAuthorizationError, withAuthorizationTimeout } from '../services
 import { getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
 import { createRealtimeServer } from './socket';
+import { hasActiveMediaOwner, reserveMediaSessionResume } from './media-session-access';
 import { TestSocketClient } from '../integration/socket-client';
 let http: Server; let io: ReturnType<typeof createRealtimeServer>; let origin: string; let clients: TestSocketClient[];
 beforeEach(async () => {
@@ -39,6 +40,23 @@ beforeEach(async () => {
   http = createServer(); io = createRealtimeServer(http);
   await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve));
   origin = `http://127.0.0.1:${(http.address() as { port: number }).port}`;
+});
+
+it('reserves a media resume only after the previous room owner disconnects', async () => {
+  const owner = await connected('media-owner');
+  await owner.request('room:join', { roomId: 'media-resume-lock' });
+  expect(hasActiveMediaOwner('media-resume-lock', 'media-owner')).toBe(true);
+  expect(reserveMediaSessionResume('media-resume-lock', 'media-owner')).toBeUndefined();
+
+  await owner.close();
+  await vi.waitFor(() => expect(hasActiveMediaOwner('media-resume-lock', 'media-owner')).toBe(false));
+  const release = reserveMediaSessionResume('media-resume-lock', 'media-owner');
+  expect(release).toBeTypeOf('function');
+  expect(reserveMediaSessionResume('media-resume-lock', 'media-owner')).toBeUndefined();
+  release?.();
+  const releaseAgain = reserveMediaSessionResume('media-resume-lock', 'media-owner');
+  expect(releaseAgain).toBeTypeOf('function');
+  releaseAgain?.();
 });
 afterEach(async () => { await Promise.all(clients.map((client) => client.close())); await new Promise<void>((resolve) => io.close(() => resolve())); vi.restoreAllMocks(); });
 function client(auth: Record<string, unknown> = { token: 'user' }) { const value = new TestSocketClient(origin, auth); clients.push(value); return value; }
