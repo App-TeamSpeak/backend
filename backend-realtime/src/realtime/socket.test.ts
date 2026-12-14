@@ -17,7 +17,7 @@ vi.mock('../config/firebase', async (original) => ({
   watchAccountDeletion: mocks.watchAccountDeletion,
 }));
 import { AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
-import { getWebRtcIceServers } from '../config/env';
+import { env, getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
 import { createRealtimeServer } from './socket';
 import { TestSocketClient } from '../integration/socket-client';
@@ -382,6 +382,28 @@ it('sends ICE configuration only to the joining socket, including on a repeated 
     { iceServers: getWebRtcIceServers() },
   ]);
   expect(configurations(peer)).toEqual([{ iceServers: getWebRtcIceServers() }]);
+});
+
+it('sends freshly generated Cloudflare ICE credentials only to the authenticated joining socket', async () => {
+  const original = { nodeEnv: env.NODE_ENV, keyId: env.TURN_KEY_ID, token: env.TURN_KEY_API_TOKEN };
+  const iceServers = [{ urls: ['turn:turn.cloudflare.com:3478?transport=udp'], username: 'temporary-user', credential: 'temporary-password' }];
+  const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ iceServers }) });
+  vi.stubGlobal('fetch', fetch);
+  env.NODE_ENV = 'development'; env.TURN_KEY_ID = 'test-key-id'; env.TURN_KEY_API_TOKEN = 'test-api-token';
+
+  try {
+    const existing = await connected('existing');
+    await existing.request('room:join', { roomId: 'cloudflare-ice' });
+    const joining = await connected('joining');
+    await joining.request('room:join', { roomId: 'cloudflare-ice' });
+    expect(await joining.wait('webrtc:config')).toEqual({ iceServers });
+    expect(existing.received.filter(([event]) => event === 'webrtc:config')).toHaveLength(1);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(fetch.mock.calls)).not.toContain('temporary-password');
+  } finally {
+    env.NODE_ENV = original.nodeEnv; env.TURN_KEY_ID = original.keyId; env.TURN_KEY_API_TOKEN = original.token;
+    vi.unstubAllGlobals();
+  }
 });
 
 it.each([

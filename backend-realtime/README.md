@@ -16,7 +16,7 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 | servidor → cliente | `room:participant-joined` | `{ userId, authorName }`; gateway → otros miembros al entrar el primer socket de ese UID | no se duplica por pestañas/conexiones adicionales del mismo UID |
 | servidor → cliente | `room:participant-left` | `{ userId }`; gateway → otros miembros al salir el último socket de ese UID | no se duplica por conexiones adicionales |
 | servidor → cliente | `room:access-revoked` | `{ roomId, code }`; gateway → socket afectado | `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
-| servidor → cliente | `webrtc:config` | `{ iceServers }`; gateway → socket autenticado que entra/reingresa | configuración TURN parcial impide iniciar el gateway |
+| servidor → cliente | `webrtc:config` | `{ iceServers }`; gateway → socket autenticado que entra/reingresa | si Cloudflare falla, el gateway conserva el ingreso y devuelve la configuración STUN/fallback sin registrar secretos |
 | cliente → servidor → cliente | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | payload opaco; emisor → gateway → otros sockets en su sala activa; gateway añade `fromUserId` verificado | errores de autorización por `error:message` y acknowledgement |
 | cliente → servidor → cliente | `media:state`, `screen:state` | booleanos validados por socket; gateway → otros sockets de la sala con el estado vigente agregado por UID | errores de autorización por `error:message` y acknowledgement |
 | servidor → cliente | `error:message` | `{ code, message }`; gateway → socket emisor | error controlado sin detalles internos |
@@ -54,15 +54,27 @@ conexión, el gateway recalcula y anuncia el estado de las restantes; el último
 socket sigue produciendo `room:participant-left`.
 
 Al entrar o reconectarse a una sala, el socket autenticado recibe
-`webrtc:config` con `{ iceServers }`: STUN usa `STUN_SERVER_URL` o el valor
-predeterminado `stun:stun.l.google.com:19302`. TURN se agrega cuando se definen
-juntas `TURN_SERVER_URL`, `TURN_SERVER_USERNAME` y `TURN_SERVER_CREDENTIAL`;
-el servicio rechaza una configuración parcial al iniciar. En producción se
-recomienda usar credenciales TURN temporales. Las ofertas, respuestas y
+`webrtc:config` con `{ iceServers }`. Si están definidas `TURN_KEY_ID` y
+`TURN_KEY_API_TOKEN`, el backend pide a Cloudflare credenciales ICE con TTL de
+una hora y entrega únicamente `iceServers` al socket autenticado. Las claves
+permanecen en Render/backend-realtime; no deben configurarse con prefijo `VITE_`
+ni publicarse en el cliente o GitHub. Si Cloudflare no responde, el ingreso y el
+chat continúan y el gateway envía STUN más cualquier fallback estático. STUN usa
+`STUN_SERVER_URL` o el valor predeterminado `stun:stun.l.google.com:19302`.
+TURN estático sigue disponible con `TURN_SERVER_URL`, `TURN_SERVER_USERNAME` y
+`TURN_SERVER_CREDENTIAL` configuradas juntas. Las ofertas, respuestas y
 candidatos ICE se retransmiten únicamente a los otros sockets de la sala activa,
 con el UID autenticado del emisor en `fromUserId`. Al abandonar la sala o
 desconectarse, `room:participant-left` permite a los clientes cerrar sus
 conexiones peer asociadas.
+
+El adaptador WebRTC legacy usa la misma sesión multimedia y el mismo transporte
+Socket.IO para chat y señalización. Mantiene negociación y recuperación por
+pareja, para que un peer que falle no interrumpa las otras conexiones. Los nuevos
+ingresos reciben su propia configuración ICE al completar `room:join`; así los
+participantes tardíos negocian con las sesiones activas sin publicar claves de
+Cloudflare. La API key solo genera credenciales temporales; la configuración no
+garantiza por sí misma que una red permita alcanzar TURN.
 
 Cuando se elimina una sala, cada conexión activa en esa sala recibe
 `room:access-revoked` con `{ roomId, code: 'ROOM_NOT_FOUND' }`. El gateway retira

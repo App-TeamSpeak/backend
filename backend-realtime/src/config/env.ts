@@ -14,6 +14,8 @@ export const environmentSchema = z.object({
   MEDIA_PROVIDER: z.enum(['legacy', 'metered-peer']).default('legacy'),
   METERED_REALTIME_KEY_ID: optionalSetting(z.string().min(1)),
   METERED_REALTIME_KEY_SECRET: optionalSetting(z.string().min(1)),
+  TURN_KEY_ID: optionalSetting(z.string().min(1)),
+  TURN_KEY_API_TOKEN: optionalSetting(z.string().min(1)),
   PORT: z.coerce.number().int().positive().default(10000),
   CORS_ORIGINS: list,
   FIREBASE_EXPECTED_PROJECT_ID: optionalSetting(z.string().min(1)),
@@ -27,6 +29,9 @@ export const environmentSchema = z.object({
   TURN_SERVER_CREDENTIAL: optionalSetting(z.string().min(1)),
 }).superRefine((value, context) => {
   const turnSettings = [value.TURN_SERVER_URL, value.TURN_SERVER_USERNAME, value.TURN_SERVER_CREDENTIAL];
+  if (Boolean(value.TURN_KEY_ID) !== Boolean(value.TURN_KEY_API_TOKEN)) {
+    context.addIssue({ code: 'custom', path: ['TURN_KEY_ID'], message: 'TURN_KEY_ID y TURN_KEY_API_TOKEN deben configurarse juntos.' });
+  }
   // Metered Peer handles media transport itself; legacy TURN settings must not
   // prevent that provider from starting.
   if (value.MEDIA_PROVIDER === 'legacy' && turnSettings.some(Boolean) && !turnSettings.every(Boolean)) {
@@ -57,7 +62,7 @@ export const env = environmentSchema.parse(process.env);
 
 type WebRtcEnvironment = Pick<
   z.infer<typeof environmentSchema>,
-  'STUN_SERVER_URL' | 'TURN_SERVER_URL' | 'TURN_SERVER_USERNAME' | 'TURN_SERVER_CREDENTIAL'
+  'STUN_SERVER_URL' | 'TURN_SERVER_URL' | 'TURN_SERVER_USERNAME' | 'TURN_SERVER_CREDENTIAL' | 'TURN_KEY_ID' | 'TURN_KEY_API_TOKEN'
 >;
 
 export function getWebRtcIceServers(configuration: WebRtcEnvironment = env) {
@@ -84,10 +89,14 @@ export function getWebRtcIceServerStatus(configuration: WebRtcEnvironment = env)
   );
   const turnUrls = urls.filter((url) => /^turns?:/i.test(url));
 
+  const cloudflareConfigured = Boolean(configuration.TURN_KEY_ID && configuration.TURN_KEY_API_TOKEN);
+  const staticTurnConfigured = turnUrls.length > 0;
   return {
     stunServerCount: urls.filter((url) => /^stun:/i.test(url)).length,
-    turnServerCount: turnUrls.length,
-    turnConfigured: turnUrls.length > 0,
-    turnSchemes: [...new Set(turnUrls.map((url) => url.toLowerCase().startsWith('turns:') ? 'turns' : 'turn'))],
+    turnServerCount: cloudflareConfigured && !staticTurnConfigured ? 6 : turnUrls.length,
+    turnConfigured: staticTurnConfigured || cloudflareConfigured,
+    turnSchemes: cloudflareConfigured && !staticTurnConfigured
+      ? ['turn', 'turns']
+      : [...new Set(turnUrls.map((url) => url.toLowerCase().startsWith('turns:') ? 'turns' : 'turn'))],
   };
 }
