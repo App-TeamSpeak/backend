@@ -41,6 +41,14 @@ describe('WebRTC ICE environment configuration', () => {
     expect(JSON.stringify(status)).not.toContain('relay.example.test');
   });
 
+  it('reports Cloudflare TURN availability without exposing the server key', () => {
+    const configuration = environmentSchema.parse({ TURN_KEY_ID: 'private-id', TURN_KEY_API_TOKEN: 'private-token' });
+    const status = getWebRtcIceServerStatus(configuration);
+    expect(status).toMatchObject({ turnConfigured: true, turnServerCount: 6, turnSchemes: ['turn', 'turns'] });
+    expect(JSON.stringify(status)).not.toContain('private-token');
+    expect(JSON.stringify(status)).not.toContain('private-id');
+  });
+
   it.each([
     { TURN_SERVER_URL: 'turn:relay.example.test:3478' },
     { TURN_SERVER_USERNAME: 'temporary-user' },
@@ -81,6 +89,12 @@ describe('WebRTC ICE environment configuration', () => {
     expect(getWebRtcIceServers(configuration)).toEqual([
       { urls: 'stun:stun.l.google.com:19302' },
     ]);
+  });
+
+  it('requires Cloudflare TURN key ID and secret together', () => {
+    expect(environmentSchema.safeParse({ TURN_KEY_ID: 'private-id' }).success).toBe(false);
+    expect(environmentSchema.safeParse({ TURN_KEY_API_TOKEN: 'private-token' }).success).toBe(false);
+    expect(environmentSchema.safeParse({ TURN_KEY_ID: 'private-id', TURN_KEY_API_TOKEN: 'private-token' }).success).toBe(true);
   });
 
   it('does not validate legacy TURN settings when Metered Peer is the media provider', () => {

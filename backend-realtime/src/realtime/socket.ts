@@ -3,6 +3,7 @@ import type { Server as HttpServer } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import { createAccountAccess } from './account-access';
 import { env, getWebRtcIceServers } from '../config/env';
+import { getRoomIceServers } from '../services/cloudflare-turn.service';
 import { FirebaseConfigurationError } from '../config/firebase';
 import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
@@ -203,6 +204,20 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
         stop();
       }
     };
+    const sendWebRtcConfig = (roomId: string, generation: number) => {
+      if (env.MEDIA_PROVIDER !== 'legacy') return;
+      const emit = (iceServers: Awaited<ReturnType<typeof getRoomIceServers>>) => {
+        if (socket.connected && !stopping && socket.data.roomId === roomId
+          && socket.data.roomGeneration === generation && socket.rooms.has(roomId)) {
+          socket.emit('webrtc:config', { iceServers });
+        }
+      };
+      if (env.NODE_ENV === 'test' || !env.TURN_KEY_ID) {
+        emit(getWebRtcIceServers());
+        return;
+      }
+      void getRoomIceServers().then(emit);
+    };
 
     protect('room:join', async (payload, allowed, ack, _receivedRoomGeneration, receivedRevision, receivedRevocationEpoch) => {
       const value = field(payload, 'roomId');
@@ -250,7 +265,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           const mediaState = roomPresence.announceMediaSnapshot(socket, roomId);
           socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
           socket.emit('room:joined', { roomId, ...roomPresence.participantDirectory(socket, roomId) });
-          if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
+          sendWebRtcConfig(roomId, (socket.data.roomGeneration as number | undefined) ?? 0);
           appliedTransitionRevision = Math.max(appliedTransitionRevision, receivedRevision);
           ack?.({ ok: true });
           return;
@@ -275,7 +290,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
           return;
         }
         roomPresence.announceParticipant(socket, roomId);
-        if (env.MEDIA_PROVIDER === 'legacy') socket.emit('webrtc:config', { iceServers: getWebRtcIceServers() });
+        sendWebRtcConfig(roomId, generation);
         schedulePresenceSync(roomId, socket.data.user.uid);
         appliedTransitionRevision = receivedRevision;
         ack?.({ ok: true });
