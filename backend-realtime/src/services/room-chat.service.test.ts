@@ -268,3 +268,30 @@ describe('watchRoomAccess', () => {
   });
 });
 
+
+
+it('watchRoomAccess distinguishes unavailable Firestore from a revoked room', () => {
+  mocks.getFirestoreDb.mockImplementation(() => { throw new Error('unavailable'); });
+  const revoked = vi.fn();
+  const failed = vi.fn();
+  const stop = watchRoomAccess('room-1', 'user-1', revoked, failed);
+  expect(failed).toHaveBeenCalledOnce();
+  expect(revoked).not.toHaveBeenCalled();
+  stop();
+});
+
+it('watchRoomAccess releases a listener that fails synchronously during registration', () => {
+  const stopRoom = vi.fn();
+  const memberCollection = vi.fn();
+  mocks.getFirestoreDb.mockReturnValue({ collection: () => ({ doc: () => ({
+    onSnapshot: (_next: unknown, error: () => void) => { error(); return stopRoom; },
+    collection: memberCollection,
+  }) }) });
+  const revoked = vi.fn();
+  const failed = vi.fn();
+  watchRoomAccess('room-1', 'user-1', revoked, failed)();
+  expect(failed).toHaveBeenCalledOnce();
+  expect(revoked).not.toHaveBeenCalled();
+  expect(stopRoom).toHaveBeenCalledOnce();
+  expect(memberCollection).not.toHaveBeenCalled();
+});

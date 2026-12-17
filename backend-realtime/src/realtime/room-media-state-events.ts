@@ -1,5 +1,5 @@
 import type { Socket } from 'socket.io';
-import { field, report, type ProtectEvent } from './event-protocol';
+import { field, rejectOperation, type ProtectEvent } from './event-protocol';
 import { createRoomMediaPresence } from './room-media-presence';
 
 export function registerRoomMediaStateEvents(
@@ -17,14 +17,14 @@ export function registerRoomMediaStateEvents(
         && expected.every((key) => typeof field(payload, key) === 'boolean');
       if (!roomId || !socket.rooms.has(roomId) || typeof generation !== 'number'
         || socket.data.roomGeneration !== generation || !allowed()) {
-        report(socket, 'ROOM_ACCESS_DENIED', ack);
+        rejectOperation('ROOM_ACCESS_DENIED', ack);
         return;
       }
       const mediaState = presence.readSnapshotState(socket, roomId);
       if (mediaState.sessions[socket.data.user.uid] !== socket.data.mediaSessionId) {
-        report(socket, 'ROOM_ACCESS_DENIED', ack); return;
+        rejectOperation('ROOM_ACCESS_DENIED', ack); return;
       }
-      if (!validPayload) { report(socket, 'EVENT_FAILED', ack); return; }
+      if (!validPayload) { rejectOperation('EVENT_FAILED', ack); return; }
       const previous = (event === 'media:state' ? socket.data.mediaState : socket.data.screenState) as
         { generation: number; revision: number } | undefined;
       if (previous?.generation === generation && previous.revision >= receivedRevision) {

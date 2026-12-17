@@ -148,7 +148,7 @@ it('BUG-007: a valid leave prevents an earlier pending join from restoring membe
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
   expect(await alice.request('room:leave')).toEqual({ ok: true });
   authorization.resolve();
-  expect(await pendingJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await pendingJoin).toMatchObject({ ok: false, error: { code: 'ROOM_TRANSITION_SUPERSEDED' } });
   expect(await observer.request('room:join', { roomId: 'race-room' })).toEqual({ ok: true });
   expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
     .toMatchObject({ participants: ['observer'] });
@@ -183,7 +183,7 @@ it('BUG-007: an older leave cannot remove a newer valid room switch', async () =
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
   expect(await alice.request('room:join', { roomId: 'second-room' })).toEqual({ ok: true });
   delayedLeave.resolve();
-  expect(await leaving).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await leaving).toMatchObject({ ok: false, error: { code: 'ROOM_TRANSITION_SUPERSEDED' } });
   const observer = await connected('observer');
   expect(await observer.request('room:join', { roomId: 'second-room' })).toEqual({ ok: true });
   expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
@@ -200,7 +200,7 @@ it('BUG-007: a new join after valid leave succeeds while an older join is still 
   expect(await alice.request('room:leave')).toEqual({ ok: true });
   expect(await alice.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
   delayedJoin.resolve();
-  expect(await staleJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await staleJoin).toMatchObject({ ok: false, error: { code: 'ROOM_TRANSITION_SUPERSEDED' } });
   const observer = await connected('observer');
   expect(await observer.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
   expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
@@ -302,7 +302,7 @@ it('BUG-007: pending transitions retain the two-authorization admission limit', 
   reads[1].resolve();
   expect(await leaving).toEqual({ ok: true });
   reads[0].resolve();
-  expect(await joining).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await joining).toMatchObject({ ok: false, error: { code: 'ROOM_TRANSITION_SUPERSEDED' } });
   expect(await alice.request('room:join', { roomId: 'later-room' })).toEqual({ ok: true });
 });
 
@@ -335,7 +335,7 @@ it('BUG-007: an earlier pending join cannot replace a later valid room switch', 
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledOnce());
   expect(await alice.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
   delayedJoin.resolve();
-  expect(await oldJoin).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(await oldJoin).toMatchObject({ ok: false, error: { code: 'ROOM_TRANSITION_SUPERSEDED' } });
   const observer = await connected('observer');
   expect(await observer.request('room:join', { roomId: 'new-room' })).toEqual({ ok: true });
   expect(observer.received.filter(([event]) => event === 'room:joined').at(-1)?.[1])
@@ -1098,18 +1098,20 @@ it('disconnects without resetting pending read capacity and discards late result
 });
 it('keeps stuck reads in the server budget across disconnects and recovers after settlement', async () => {
   const users = await Promise.all(Array.from({ length: 32 }, (_, n) => connected('user-' + n)));
+  await Promise.all(users.map(user => user.request('room:join', { roomId: 'budget-room' })));
+  mocks.startAccountAuthorization.mockClear();
   const raw = deferred();
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: raw.promise, settled: raw.promise.then(() => undefined, () => undefined) }));
   for (const user of users) { user.send('media:state', { microphone: false, camera: false }); user.send('screen:state', { sharing: false }); }
   await vi.waitFor(() => expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64));
   await Promise.all(users.map((user) => user.close()));
   const fresh = await connected('fresh');
-  expect(await fresh.request('media:state', { microphone: false, camera: false })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  expect(await fresh.request('room:join', { roomId: 'stuck-budget' })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64);
   raw.resolve(); await new Promise<void>((resolve) => setImmediate(resolve));
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: Promise.resolve(), settled: Promise.resolve() }));
   await fresh.request('room:join', { roomId: 'stuck-budget' });
-  expect(await fresh.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true });
+  expect(await fresh.request('room:join', { roomId: 'stuck-budget' })).toEqual({ ok: true });
 });
 
 it('proactively disconnects all local sessions of one UID while preserving another user and room cleanup', async () => {
@@ -1150,6 +1152,8 @@ it('observer failure cannot free the shared budget of outstanding SDK reads', as
     failed.set(uid, error); queueMicrotask(() => changed(false)); return vi.fn();
   });
   const users = await Promise.all(Array.from({ length: 32 }, (_, n) => connected('observed-' + n)));
+  await Promise.all(users.map(user => user.request('room:join', { roomId: 'budget-room' })));
+  mocks.startAccountAuthorization.mockClear();
   const raw = deferred();
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: raw.promise, settled: raw.promise.then(() => undefined, () => undefined) }));
   for (const user of users) { user.send('media:state', { microphone: false, camera: false }); user.send('screen:state', { sharing: false }); }
@@ -1159,12 +1163,12 @@ it('observer failure cannot free the shared budget of outstanding SDK reads', as
   for (const error of failed.values()) error({ code: 'FIREBASE_OBSERVER_FAILED' });
   await Promise.all(closed);
   const fresh = await connected('fresh');
-  expect(await fresh.request('media:state', { microphone: false, camera: false })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
+  expect(await fresh.request('room:join', { roomId: 'stuck-budget' })).toMatchObject({ error: { code: 'AUTHORIZATION_BUSY' } });
   expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(64);
   raw.resolve(); await new Promise<void>((resolve) => setImmediate(resolve));
   mocks.startAccountAuthorization.mockImplementation(() => ({ authorized: Promise.resolve(), settled: Promise.resolve() }));
   await fresh.request('room:join', { roomId: 'observer-budget' });
-  expect(await fresh.request('media:state', { microphone: false, camera: false })).toEqual({ ok: true }); log.mockRestore();
+  expect(await fresh.request('room:join', { roomId: 'stuck-budget' })).toEqual({ ok: true }); log.mockRestore();
 });
 
 it.each([false, undefined, 'true', 1])('rejects an unverified handshake despite client-supplied verification: %s', async (claim) => {
@@ -1471,4 +1475,68 @@ it('syncs Firestore room presence across multi-tab join, leave, disconnect, and 
 
   await second.close();
   await vi.waitFor(() => expect(state.has('room-sync/user-b')).toBe(false));
+});
+
+
+it('reconnect: buffered media and signaling before fresh room join cannot consume admission slots or emit global denial', async () => {
+  const previous = await connected('rejoining');
+  await previous.request('room:join', { roomId: 'recovery-room' });
+  await previous.close();
+  const fresh = await connected('rejoining');
+  mocks.startAccountAuthorization.mockClear();
+  const media = fresh.request('media:state', { microphone: true, camera: false });
+  const screen = fresh.request('screen:state', { sharing: true });
+  const offer = fresh.request('webrtc:offer', {});
+  const joining = fresh.request('room:join', { roomId: 'recovery-room' });
+  for (const operation of [media, screen, offer]) {
+    expect(await operation).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  }
+  expect(await joining).toEqual({ ok: true });
+  expect(mocks.startAccountAuthorization).toHaveBeenCalledTimes(1);
+  expect(fresh.received.some(([event]) => event === 'error:message' || event === 'room:access-revoked')).toBe(false);
+  expect(await fresh.request('media:state', { microphone: true, camera: false })).toEqual({ ok: true });
+});
+
+it('reconnect: a late signal for a previous peer session does not disconnect or revoke the sender', async () => {
+  const alice = await connected('alice');
+  const bob = await connected('bob');
+  await alice.request('room:join', { roomId: 'network-flap' });
+  await bob.request('room:join', { roomId: 'network-flap' });
+  const stale = await establishOffer(alice, bob);
+  await bob.close();
+  const freshBob = await connected('bob');
+  await freshBob.request('room:join', { roomId: 'network-flap' });
+  expect(await alice.request('webrtc:offer', stale)).toMatchObject({ ok: false, error: { code: 'ROOM_ACCESS_DENIED' } });
+  expect(alice.received.some(([event]) => event === 'error:message' || event === 'room:access-revoked')).toBe(false);
+  expect(await alice.request('room:join', { roomId: 'network-flap' })).toEqual({ ok: true });
+  expect(await freshBob.request('chat:send', { text: 'connected again' })).toEqual({ ok: true });
+});
+
+it('reconnect: room watcher failure closes only the affected transport, then rechecks membership on re-entry', async () => {
+  let fail!: () => void;
+  const stop = vi.fn();
+  mocks.watchRoomAccess.mockImplementation((_room, uid, _revoked, error) => {
+    if (uid === 'guest') fail = error;
+    return stop;
+  });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const host = await connected('host');
+  const guest = await connected('guest');
+  await host.request('room:join', { roomId: 'recovery-room' });
+  await guest.request('room:join', { roomId: 'recovery-room' });
+  const serverGuest = [...io.sockets.sockets.values()].find(socket => socket.data.user.uid === 'guest')!;
+  const reason = new Promise<string>(resolve => serverGuest.once('disconnect', resolve));
+  const disconnected = guest.wait('disconnect');
+  const left = host.wait('room:participant-left');
+  fail();
+  await disconnected;
+  expect(await reason).not.toBe('server namespace disconnect');
+  expect(await left).toEqual({ userId: 'guest' });
+  expect(guest.received.some(([event]) => event === 'error:message' || event === 'room:access-revoked')).toBe(false);
+  expect(io.sockets.adapter.rooms.get('recovery-room')?.size).toBe(1);
+  const fresh = await connected('guest');
+  expect(await fresh.request('room:join', { roomId: 'recovery-room' })).toEqual({ ok: true });
+  expect(io.sockets.adapter.rooms.get('recovery-room')?.size).toBe(2);
+  expect(mocks.ensureRoomAccessible).toHaveBeenCalledWith('recovery-room', 'guest');
+  expect(warn).toHaveBeenCalledWith({ event: 'room_observer_unavailable', code: 'AUTHORIZATION_UNAVAILABLE' });
 });

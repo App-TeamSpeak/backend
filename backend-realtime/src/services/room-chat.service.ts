@@ -1,4 +1,4 @@
-import { Timestamp } from 'firebase-admin/firestore';
+import { Timestamp, type DocumentReference } from 'firebase-admin/firestore';
 import { getFirestoreDb } from '../config/firebase';
 import { withAuthorizationTimeout } from './account-state.service';
 
@@ -122,7 +122,7 @@ export function watchRoomAccess(
     onRevoked('ROOM_ACCESS_DENIED');
     return () => undefined;
   }
-  const roomRef = getFirestoreDb().collection('rooms').doc(roomId);
+  let roomRef: DocumentReference;
   let checkingRoom = false;
   let active = true;
   let roomExists: boolean | undefined;
@@ -164,6 +164,7 @@ export function watchRoomAccess(
   };
 
   try {
+    roomRef = getFirestoreDb().collection('rooms').doc(roomId);
     stopRoom = roomRef.onSnapshot((snapshot) => {
       if (!active) return;
       roomExists = snapshot.exists;
@@ -179,6 +180,8 @@ export function watchRoomAccess(
       onError();
     });
 
+    // The SDK (or a test adapter) can fail synchronously during registration.
+    if (!active) { stopRoom(); return stop; }
     stopMember = roomRef.collection('members').doc(uid).onSnapshot((snapshot) => {
       if (!active) return;
       memberExists = snapshot.exists;
@@ -188,9 +191,9 @@ export function watchRoomAccess(
       stop();
       onError();
     });
+    if (!active) stopMember();
   } catch {
-    stop();
-    onError();
+    if (active) { stop(); onError(); }
   }
 
   return stop;

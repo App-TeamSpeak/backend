@@ -13,6 +13,7 @@ export const messages = {
   ROOM_ID_INVALID: 'Ingresa un identificador de sala válido.',
   ROOM_NOT_FOUND: 'La sala no existe.',
   ROOM_ACCESS_DENIED: 'No tienes acceso a esta sala.',
+  ROOM_TRANSITION_SUPERSEDED: 'El intento de ingreso o salida ya no está vigente.',
   MESSAGE_INVALID: 'El mensaje no es válido.',
   EVENT_FAILED: 'No se pudo completar el evento.',
 };
@@ -38,4 +39,12 @@ export function report(socket: Socket, code: Code, ack?: Ack) {
   const error = { code, message: messages[code] };
   socket.emit('error:message', error);
   ack?.({ ok: false, error });
+}
+
+/** Reject a single obsolete/invalid operation, not the user's room membership.
+ * Keep existing acknowledgement codes for media and signaling clients.
+ * Fire-and-forget stale packets are discarded; a global error can terminate a newer join.
+ */
+export function rejectOperation(code: Code, ack?: Ack): void {
+  ack?.({ ok: false, error: { code, message: messages[code] } });
 }
