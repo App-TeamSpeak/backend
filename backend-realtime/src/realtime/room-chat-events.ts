@@ -1,6 +1,6 @@
 import type { Server, Socket } from 'socket.io';
 import { ensureRoomAccessible, persistRoomMessage, RoomChatError } from '../services/room-chat.service';
-import { field, report, type Code, type ProtectEvent } from './event-protocol';
+import { field, report, rejectOperation, type Code, type ProtectEvent } from './event-protocol';
 
 type RoomAccessFailure = (roomId: string, generation: number, code: 'ROOM_NOT_FOUND' | 'ROOM_ACCESS_DENIED') => void;
 
@@ -13,7 +13,7 @@ export function registerRoomChatEvents(
   protect('chat:send', async (payload, allowed, ack, receivedRoomGeneration) => {
     // Bind the send to the room active when the event arrived, before authorization.
     if (socket.data.roomGeneration !== receivedRoomGeneration) {
-      report(socket, 'ROOM_ACCESS_DENIED', ack);
+      rejectOperation('ROOM_ACCESS_DENIED', ack);
       return;
     }
     const value = field(payload, 'text');
@@ -25,18 +25,21 @@ export function registerRoomChatEvents(
       await ensureRoomAccessible(roomId, socket.data.user.uid);
     } catch (error) {
       const code: Code = error instanceof RoomChatError ? error.code : 'AUTHORIZATION_UNAVAILABLE';
+      if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
+        rejectOperation('ROOM_ACCESS_DENIED', ack); return;
+      }
       if (code === 'ROOM_NOT_FOUND' || code === 'ROOM_ACCESS_DENIED') revokeRoomAccess(roomId, generation ?? 0, code);
       report(socket, code, ack);
       return;
     }
     if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
-      report(socket, 'ROOM_ACCESS_DENIED', ack);
+      rejectOperation('ROOM_ACCESS_DENIED', ack);
       return;
     }
     try {
       const saved = await persistRoomMessage(roomId, socket.data.user.uid, message);
       if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
-        report(socket, 'ROOM_ACCESS_DENIED', ack);
+        rejectOperation('ROOM_ACCESS_DENIED', ack);
         return;
       }
       io.to(roomId).emit('chat:message', {
@@ -46,6 +49,9 @@ export function registerRoomChatEvents(
       ack?.({ ok: true });
     } catch (error) {
       const code: Code = error instanceof RoomChatError ? error.code : 'EVENT_FAILED';
+      if (!allowed() || socket.data.roomId !== roomId || socket.data.roomGeneration !== generation) {
+        rejectOperation('ROOM_ACCESS_DENIED', ack); return;
+      }
       if (code === 'ROOM_NOT_FOUND' || code === 'ROOM_ACCESS_DENIED') revokeRoomAccess(roomId, generation ?? 0, code);
       report(socket, code, ack);
     }

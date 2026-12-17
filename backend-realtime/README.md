@@ -8,8 +8,8 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 
 | Dirección | Evento | Payload / emisor → receptor | Fallos observables |
 | --- | --- | --- | --- |
-| cliente → servidor | `room:join` | `{ roomId }`; miembro autenticado → gateway | `ROOM_ID_REQUIRED`, `ROOM_ID_INVALID`, `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
-| cliente → servidor | `room:leave` | —; miembro autenticado → gateway | errores de autorización por `error:message` y acknowledgement |
+| cliente → servidor | `room:join` | `{ roomId }`; miembro autenticado → gateway | `ROOM_ID_REQUIRED`, `ROOM_ID_INVALID`, `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED`, `ROOM_TRANSITION_SUPERSEDED` |
+| cliente → servidor | `room:leave` | —; miembro autenticado → gateway | errores de autorización; `ROOM_TRANSITION_SUPERSEDED` en acknowledgement |
 | cliente → servidor | `chat:send` | `{ text }`; miembro autenticado → gateway | `MESSAGE_INVALID` y errores de autorización |
 | servidor → cliente | `chat:message` | `{ messageId, authorId, text, createdAt }`; gateway → miembros de la sala | `EVENT_FAILED` si falla el envío |
 | servidor → cliente | `room:joined` | `{ roomId, participants, participantNames }`; gateway → socket que ingresó | no se emite si se rechaza el ingreso |
@@ -17,8 +17,8 @@ Gateway Socket.IO para presencia de participantes, chat en tiempo real y señali
 | servidor → cliente | `room:participant-left` | `{ userId }`; gateway → otros miembros al salir el último socket de ese UID | no se duplica por conexiones adicionales |
 | servidor → cliente | `room:access-revoked` | `{ roomId, code }`; gateway → socket afectado | `ROOM_NOT_FOUND`, `ROOM_ACCESS_DENIED` |
 | servidor → cliente | `webrtc:config` | `{ iceServers }`; gateway → socket autenticado que entra/reingresa | si Cloudflare falla, el gateway conserva el ingreso y devuelve la configuración STUN/fallback sin registrar secretos |
-| cliente → servidor → cliente | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | payload opaco; emisor → gateway → otros sockets en su sala activa; gateway añade `fromUserId` verificado | errores de autorización por `error:message` y acknowledgement |
-| cliente → servidor → cliente | `media:state`, `screen:state` | booleanos validados por socket; gateway → otros sockets de la sala con el estado vigente agregado por UID | errores de autorización por `error:message` y acknowledgement |
+| cliente → servidor → cliente | `webrtc:offer`, `webrtc:answer`, `webrtc:ice-candidate` | payload opaco; emisor → gateway → otros sockets en su sala activa; gateway añade `fromUserId` verificado | rechazos de señal en acknowledgement; revocaciones reales de cuenta por `error:message` |
+| cliente → servidor → cliente | `media:state`, `screen:state` | booleanos validados por socket; gateway → otros sockets de la sala con el estado vigente agregado por UID | rechazos de operación en acknowledgement; revocaciones reales de cuenta por `error:message` |
 | servidor → cliente | `error:message` | `{ code, message }`; gateway → socket emisor | error controlado sin detalles internos |
 
 Los eventos protegidos responden `ack({ ok: true })` cuando se aceptan. Si se
@@ -40,6 +40,25 @@ Para unirse por ID o enlace directo, el cliente autenticado llama primero a
 la respuesta. Realtime comprueba que la sala exista y que el usuario sea el
 propietario o tenga membresía. Si se reconecta, el cliente vuelve a emitir
 `room:join` para recuperar la presencia.
+
+### Recuperación ante una red inestable
+
+- Los paquetes de medios/señalización obsoletos (por ejemplo, candidatos ICE
+  destinados a una sesión ya reemplazada) siguen rechazándose con el mismo
+  acknowledgement, sin publicar `error:message`. Si no solicitan acknowledgement,
+  se descartan. Un rechazo de operación no equivale a revocar la membresía.
+- `media:state` y `screen:state` recibidos antes de un ingreso válido se descartan
+  sin consumir los slots de autorización. Los eventos admitidos conservan todos
+  los controles. Una transición superada responde `ROOM_TRANSITION_SUPERSEDED`
+  sin emitir un rechazo global; la transición más reciente conserva su efecto.
+- Si falla la supervisión de acceso en Firestore, se limpia la pertenencia local
+  y se cierra el transporte para que Socket.IO pueda reconectar e iniciar una nueva
+  autorización. El diagnóstico `room_observer_unavailable` no contiene secretos.
+  Una eliminación de sala o membresía confirmada conserva `room:access-revoked`.
+- El gateway no conserva autorizaciones de sala después de una desconexión ni
+  cambia la propiedad/lease multimedia. El cliente debe volver a autenticar e
+  ingresar. La reconexión del proveedor de medios y el backoff del navegador
+  siguen siendo responsabilidades del cliente.
 
 `room:joined` se envía al socket solicitante con los UID únicos presentes.
 Las demás conexiones de la sala reciben `room:participant-joined` con el primer
