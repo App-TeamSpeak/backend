@@ -5,29 +5,29 @@ import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesColle
 import { roomParticipantProfile } from './users.service';
 import type { RoomDocument } from './firestore.documents';
 
-async function memberSnapshot(roomId: string, uid: string, db: Firestore) {
-  return getRoomMembersCollection(roomId, db).doc(uid).get();
-}
 export async function requireRoom(roomId: string, uid: string, db: Firestore) {
-  const room = await getFirestoreCollections(db).rooms.doc(roomId).get();
+  // Batch the independent room and membership reads into one Firestore round trip.
+  const [room, member] = await db.getAll(
+    getFirestoreCollections(db).rooms.doc(roomId),
+    getRoomMembersCollection(roomId, db).doc(uid),
+  );
   if (!room.exists) throw new AppError(404, 'ROOM_NOT_FOUND', 'La sala no existe.');
   const data = room.data() as RoomDocument;
-  const member = await memberSnapshot(roomId, uid, db);
   if (data.ownerId !== uid && !member.exists) throw new AppError(403, 'ROOM_ACCESS_DENIED', 'No tienes acceso a esta sala.');
   return data;
 }
 async function serialize(room: RoomDocument, db: Firestore) {
   const [members, presence] = await Promise.all([
-    getRoomMembersCollection(room.roomId, db).get(),
-    getRoomPresenceCollection(room.roomId, db).get(),
+    getRoomMembersCollection(room.roomId, db).count().get(),
+    getRoomPresenceCollection(room.roomId, db).count().get(),
   ]);
   const lastActivityAt = (room.lastActivityAt ?? room.createdAt).toDate().toISOString();
   return {
     ...room,
     createdAt: room.createdAt.toDate().toISOString(),
     lastActivityAt,
-    participants: members.size,
-    connected: presence.size,
+    participants: members.data().count,
+    connected: presence.data().count,
   };
 }
 
