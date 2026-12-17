@@ -13,6 +13,8 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
   const presence = new Map((initial.presence ?? []).map(value => [`${value.roomId}/${value.uid}`, value]));
   const users = new Map((initial.users ?? []).map(value => [String(value.uid), value]));
   let generated = 0;
+  const countReads = vi.fn();
+  const collectionReads = vi.fn();
   const ref = (kind: 'rooms' | 'members' | 'messages' | 'presence', id?: string, roomId?: string): any => {
     const key = id ?? `${kind}-${++generated}`;
     const map = kind === 'rooms' ? rooms : kind === 'members' ? members : kind === 'presence' ? presence : messages;
@@ -37,7 +39,13 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
     orderBy: vi.fn(() => ({
       orderBy: vi.fn(() => messageQuery(roomId)),
     })),
+    count: vi.fn(() => ({ get: vi.fn(async () => {
+      countReads(kind, roomId);
+      const map = kind === 'members' ? members : presence;
+      return { data: () => ({ count: [...map.keys()].filter(key => key.startsWith(`${roomId}/`)).length }) };
+    }) })),
     get: vi.fn(async () => {
+      collectionReads(kind, roomId);
       const values = kind === 'rooms'
         ? [...rooms.values()]
         : kind === 'members'
@@ -75,7 +83,7 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
       set: vi.fn(async (value: any, data: Stored, opts?: { merge?: boolean }) => value.set(data, opts)),
     })),
   } as unknown as Firestore;
-  return { db, rooms, members, messages, presence };
+  return { db, rooms, members, messages, presence, countReads, collectionReads };
 }
 
 const room = { roomId: 'room-1', ownerId: 'owner', name: 'Sala', createdAt: Timestamp.fromMillis(1) };
@@ -114,6 +122,12 @@ describe('rooms and messages services', () => {
       expect.objectContaining({ roomId: 'room-1', participants: 3, connected: 2 }),
     ]);
 
+    expect(fake.db.getAll).toHaveBeenCalledTimes(1);
+    expect(fake.db.getAll).toHaveBeenCalledWith(expect.objectContaining({ id: 'room-1' }), expect.objectContaining({ id: 'owner' }));
+    expect(fake.countReads.mock.calls).toEqual([
+      ['members', 'room-1'], ['presence', 'room-1'], ['members', 'room-1'], ['presence', 'room-1'],
+    ]);
+    expect(fake.collectionReads).not.toHaveBeenCalled();
     await deleteRoom('owner', 'room-1', fake.db);
     expect(fake.presence.size).toBe(0);
   });
@@ -316,7 +330,11 @@ describe('rooms and messages services', () => {
       expect(item).not.toHaveProperty('email');
       expect(item).not.toHaveProperty('username');
     }
-    expect((fake.db as unknown as { getAll: ReturnType<typeof vi.fn> }).getAll).toHaveBeenCalledOnce();
+    // One batched authorization read, then one batch for unique authors and deletion states.
+    expect(fake.db.getAll).toHaveBeenCalledTimes(2);
+    const authorRead = vi.mocked(fake.db.getAll).mock.calls[1];
+    expect(authorRead).toHaveLength(6);
+    expect(authorRead).toEqual(['owner', 'member', 'deleting', 'owner', 'member', 'deleting'].map(id => expect.objectContaining({ id })));
   });
 
 });
