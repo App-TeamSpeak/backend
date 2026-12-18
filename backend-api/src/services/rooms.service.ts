@@ -1,7 +1,7 @@
 import { Timestamp, type Firestore, type DocumentSnapshot } from 'firebase-admin/firestore';
 import { AppError } from '../middleware/errors';
 import { assertNoAccountDeletion } from './account-state.service';
-import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, getRoomPresenceCollection, withFirestore } from './firestore.service';
+import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, getRoomPresenceCollection, withFirestore, withFirestoreRead } from './firestore.service';
 import { roomParticipantProfile } from './users.service';
 import type { RoomDocument } from './firestore.documents';
 import { ensureRoomCode, reserveRoomCode, resolveRoomId, withRoomCode } from './room-codes.service';
@@ -20,26 +20,39 @@ export async function requireRoom(identifier: string, uid: string, db: Firestore
   return data;
 }
 async function serialize(room: RoomDocument, db: Firestore) {
-  const [members, presence, roomCode] = await Promise.all([
+  const results = await Promise.allSettled([
     getRoomMembersCollection(room.roomId, db).count().get(),
     getRoomPresenceCollection(room.roomId, db).count().get(),
     ensureRoomCode(room, db),
-  ]);
+  ] as const);
+  const [members, presence, roomCode] = results;
+  if (members.status === 'rejected') throw members.reason;
+  if (presence.status === 'rejected') throw presence.reason;
+  if (roomCode.status === 'rejected') throw roomCode.reason;
   const lastActivityAt = (room.lastActivityAt ?? room.createdAt).toDate().toISOString();
   return {
     ...room,
-    roomCode,
+    roomCode: roomCode.value,
     createdAt: room.createdAt.toDate().toISOString(),
     lastActivityAt,
-    participants: members.data().count,
-    connected: presence.data().count,
+    participants: members.value.data().count,
+    connected: presence.value.data().count,
   };
 }
 
 export async function listRooms(uid: string, db?: Firestore) {
   return withFirestore(async firestore => {
     const snapshot = await getFirestoreCollections(firestore).rooms.where('ownerId', '==', uid).get();
-    const rooms = await Promise.all(snapshot.docs.map(doc => serialize(doc.data(), firestore)));
+    const rooms = [];
+    // Each room can require two count queries and a legacy-code transaction.
+    // Wait for the entire batch to settle even when one operation fails.
+    for (let index = 0; index < snapshot.docs.length; index += 4) {
+      const batch = await Promise.allSettled(snapshot.docs.slice(index, index + 4).map(doc => serialize(doc.data(), firestore)));
+      for (const result of batch) {
+        if (result.status === 'rejected') throw result.reason;
+        rooms.push(result.value);
+      }
+    }
     return rooms.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
   }, db);
 }
@@ -62,7 +75,7 @@ export async function createRoom(uid: string, name: string, db?: Firestore) {
 }
 export async function getRoom(uid: string, roomId: string, db?: Firestore) { return withFirestore(async firestore => serialize(await requireRoom(roomId, uid, firestore), firestore), db); }
 export async function listRoomParticipants(uid: string, roomId: string, db?: Firestore) {
-  return withFirestore(async firestore => {
+  return withFirestoreRead(async firestore => {
     const room = await requireRoom(roomId, uid, firestore);
     const presence = await getRoomPresenceCollection(room.roomId, firestore).get();
     const userRefs = presence.docs

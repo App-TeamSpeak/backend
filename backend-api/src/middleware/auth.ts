@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import { AppError } from './errors';
 import { getFirebaseAuth } from '../config/firebase';
+import { createOperationBudget } from '../services/operation-deadline';
 import { isTransientFirebaseAuthError } from '../utils/firebase-auth-errors';
 
 declare global {
@@ -16,6 +17,8 @@ declare global {
     }
   }
 }
+
+const verifyWithBudget = createOperationBudget(64, () => new AppError(503, 'AUTH_UNAVAILABLE', 'La autenticación no está disponible.'));
 
 const revocationErrorCodes: Record<string, string> = {
   'auth/id-token-expired': 'AUTH_EXPIRED',
@@ -46,9 +49,9 @@ async function authenticateRequest(
   }
 
   try {
-    const decoded = options.checkRevoked
-      ? await firebaseAuth.verifyIdToken(token, true)
-      : await firebaseAuth.verifyIdToken(token);
+    const decoded = await verifyWithBudget(() => options.checkRevoked
+      ? firebaseAuth.verifyIdToken(token, true)
+      : firebaseAuth.verifyIdToken(token), 5000);
 
     if (options.requireRecent) {
       const now = Math.floor(Date.now() / 1000);

@@ -1,7 +1,7 @@
 import { FieldPath, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { AppError } from '../middleware/errors';
 import { assertNoAccountDeletion } from './account-state.service';
-import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, withFirestore } from './firestore.service';
+import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, withFirestore, withFirestoreRead } from './firestore.service';
 import { requireRoom } from './rooms.service';
 import { resolveRoomId } from './room-codes.service';
 import type { MessageHistoryQuery } from '../validators/message.validator';
@@ -52,7 +52,7 @@ export async function listMessages(
   db?: Firestore,
   { limit = 50, cursor }: MessageHistoryQuery = {},
 ) {
-  return withFirestore(async firestore => {
+  return withFirestoreRead(async firestore => {
     const room = await requireRoom(roomId, uid, firestore);
     let query = getRoomMessagesCollection(room.roomId, firestore)
       .orderBy('createdAt', 'desc')

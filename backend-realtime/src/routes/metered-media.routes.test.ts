@@ -87,6 +87,16 @@ describe('Metered media token route', () => {
     mocks.clearPendingMediaSessionRevocations.mockResolvedValue(undefined);
   });
 
+  it('does not invalidate a session when Firebase Auth has a transient failure', async () => {
+    mocks.verifyToken.mockRejectedValueOnce(Object.assign(new Error('PRIVATE'), { code: 'auth/network-request-failed' }));
+    const response = await issueToken();
+    expect(response.status).toBe(503);
+    expect(response.headers['retry-after']).toBe('3');
+    expect(response.body.code).toBe('AUTHORIZATION_UNAVAILABLE');
+    expect(mocks.createMeteredRoomToken).not.toHaveBeenCalled();
+    expect((await issueToken()).status).toBe(200);
+  });
+
   it('requires Firebase bearer authentication', async () => {
     const response = await request(app()).post(`/api/rooms/${roomId}/media-token`).send({ sessionId, sessionProof });
     expect(response.status).toBe(401);

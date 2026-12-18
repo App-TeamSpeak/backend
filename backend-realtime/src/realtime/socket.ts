@@ -5,6 +5,7 @@ import { createAccountAccess } from './account-access';
 import { env, getWebRtcIceServers } from '../config/env';
 import { getRoomIceServers } from '../services/cloudflare-turn.service';
 import { FirebaseConfigurationError } from '../config/firebase';
+import { isTransientFirebaseAuthError } from '../services/firebase-auth-errors';
 import { verifyToken } from '../services/firebase-auth.service';
 import { AccountAuthorizationError, requireActiveAccount, startAccountAuthorization, withAuthorizationTimeout } from '../services/account-state.service';
 import { ensureRoomAccessible, RoomChatError, syncRoomPresence, watchRoomAccess } from '../services/room-chat.service';
@@ -25,6 +26,7 @@ export function getRealtimeLifecycle(io: Server) {
   return lifecycle;
 }
 
+export const MAX_IN_FLIGHT_HANDSHAKES = 32;
 export const MAX_IN_FLIGHT_AUTHORIZATIONS_PER_SOCKET = 2;
 export const MAX_IN_FLIGHT_EVENT_AUTHORIZATIONS_PER_SERVER = 64;
 
@@ -54,6 +56,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     return close(callback);
   }) as typeof io.close;
 
+  let handshakesInFlight = 0;
   io.use(async (socket, next) => {
     if (stopping) { next(new Error('AUTHORIZATION_UNAVAILABLE')); return; }
     const abort = new AbortController();
@@ -64,17 +67,22 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
     const token = typeof socket.handshake.auth?.token === 'string' ? socket.handshake.auth.token : undefined;
     const deny = (code: Code) => { gone(); socket.conn.off('close', gone); socket.off('disconnect', disconnected); next(Object.assign(new Error(code), { data: { code } })); };
     if (!token) { deny('AUTH_REQUIRED'); return; }
+    if (handshakesInFlight >= MAX_IN_FLIGHT_HANDSHAKES) { deny('AUTHORIZATION_BUSY'); return; }
+    handshakesInFlight++;
     try {
       // Never accept identity from the handshake payload itself.
       let user;
       try { user = await withAuthorizationTimeout(() => verifyToken(token, true)); }
       catch (error) {
-        deny(error instanceof AccountAuthorizationError || error instanceof FirebaseConfigurationError ? 'AUTHORIZATION_UNAVAILABLE' : 'AUTH_INVALID');
+        deny(error instanceof AccountAuthorizationError || error instanceof FirebaseConfigurationError || isTransientFirebaseAuthError(error) ? 'AUTHORIZATION_UNAVAILABLE' : 'AUTH_INVALID');
         return;
       }
+      if (abort.signal.aborted || stopping) { deny('AUTHORIZATION_UNAVAILABLE'); return; }
       await requireActiveAccount(user.uid);
+      if (abort.signal.aborted || stopping) { deny('AUTHORIZATION_UNAVAILABLE'); return; }
       if (user.email_verified !== true) { deny('EMAIL_NOT_VERIFIED'); return; }
       const profile = await requireCompleteProfile(user.uid);
+      if (abort.signal.aborted || stopping) { deny('AUTHORIZATION_UNAVAILABLE'); return; }
       socket.data.user = user;
       socket.data.authorName = profile?.authorName ?? null;
       await access.attach(user.uid, {
@@ -93,6 +101,7 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       if (stopping || abort.signal.aborted || socket.data.accountAccessBlocked) { deny(socket.data.accountAccessCode ?? 'AUTHORIZATION_UNAVAILABLE'); return; }
       next();
     } catch (error) { deny(codeFor(error)); }
+    finally { handshakesInFlight--; }
   });
 
   // Includes reads belonging to disconnected sockets until they actually settle.
@@ -348,9 +357,18 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
       finally { release(); }
     }, () => ++transitionRevision);
     registerRoomChatEvents(socket, io, protect, revokeRoomAccess);
+    // A reconnect/visibility burst may legitimately need several snapshots.
+    // Bound repeated full-room serialization per socket without delaying ordinary syncs.
+    let syncTokens = 8;
+    let lastSyncRefill = Date.now();
     socket.on('room:media-sync', () => {
       const roomId = socket.data.roomId as string | undefined;
       if (socket.connected && !stopping && !socket.data.accountAccessBlocked && roomId && socket.rooms.has(roomId)) {
+        const now = Date.now();
+        syncTokens = Math.min(8, syncTokens + Math.max(0, now - lastSyncRefill) / 500);
+        lastSyncRefill = now;
+        if (syncTokens < 1) return;
+        syncTokens--;
         const mediaState = roomPresence.readSnapshotState(socket, roomId);
         socket.emit('room:media-snapshot', roomPresence.snapshot(socket, roomId, mediaState));
         roomPresence.announceMediaSnapshot(socket, roomId, mediaState);

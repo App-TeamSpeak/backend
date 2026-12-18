@@ -1,4 +1,5 @@
 import { FieldPath, type CollectionReference, type Firestore } from 'firebase-admin/firestore';
+import { withinDeadline } from './operation-deadline';
 import { AppError } from '../middleware/errors';
 import { getFirestoreDb } from '../config/firebase';
 import type { AccountDeletionDocument, MemberDocument, MessageDocument, RoomDocument, RoomPresenceDocument, UserDocument, UsernameDocument } from './firestore.documents';
@@ -26,17 +27,21 @@ export function getRoomPresenceCollection(roomId: string, firestore: Firestore =
 
 export async function checkFirestoreConnection(firestore: Firestore = getFirestoreDb()): Promise<void> {
   // La consulta solo comprueba conectividad y permisos; nunca devuelve documentos privados.
-  await firestore.collection('users').select(FieldPath.documentId()).limit(1).get();
+  await withFirestoreRead(db => db.collection('users').select(FieldPath.documentId()).limit(1).get(), firestore);
 }
 export async function getSprint0DemoDocument(
   firestore: Firestore = getFirestoreDb(),
 ): Promise<Record<string, unknown> | null> {
-  const snapshot = await firestore.collection('sprint_prueba').doc('verificacion_sprint0').get();
+  const snapshot = await withFirestoreRead(db => db.collection('sprint_prueba').doc('verificacion_sprint0').get(), firestore);
   return snapshot.exists ? (snapshot.data() as Record<string, unknown>) : null;
 }
 
 // Tracks actual service work, including transactions after an HTTP disconnect.
+export const maxFirestoreOperations = 64;
+export const firestoreReadTimeoutMs = 10000;
 let activeOperations = 0;
+let nextCapacityWarning = 0;
+const unavailable = () => new AppError(503, 'FIRESTORE_UNAVAILABLE', 'Firestore no está disponible.');
 const idleWaiters = new Set<() => void>();
 export function waitForFirestoreIdle(timeoutMs: number): Promise<boolean> {
   if (activeOperations === 0) return Promise.resolve(true);
@@ -48,6 +53,13 @@ export function waitForFirestoreIdle(timeoutMs: number): Promise<boolean> {
   });
 }
 export async function withFirestore<T>(operation: (db: Firestore) => Promise<T>, db?: Firestore): Promise<T> {
+  if (activeOperations >= maxFirestoreOperations) {
+    if (Date.now() >= nextCapacityWarning) {
+      nextCapacityWarning = Date.now() + 60_000;
+      console.warn({ event: 'firestore_admission_saturated', active: activeOperations, limit: maxFirestoreOperations });
+    }
+    throw unavailable();
+  }
   activeOperations++;
   try {
     return await operation(db ?? getFirestoreDb());
@@ -62,4 +74,10 @@ export async function withFirestore<T>(operation: (db: Firestore) => Promise<T>,
     activeOperations--;
     if (activeOperations === 0) for (const done of [...idleWaiters]) done();
   }
+}
+
+// Only for operations that do not mutate domain state. The underlying work
+// remains counted by withFirestore until it actually finishes.
+export function withFirestoreRead<T>(operation: (db: Firestore) => Promise<T>, db?: Firestore): Promise<T> {
+  return withinDeadline(withFirestore(operation, db), firestoreReadTimeoutMs, unavailable);
 }
