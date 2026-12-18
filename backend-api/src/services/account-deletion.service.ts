@@ -10,6 +10,7 @@ import { parseAccountDeletion, readDeletionResources, assertOwnedReservation, de
 import type { AccountDeletionDocument } from './firestore.documents';
 
 const MAX_BATCH_OPS = 450;
+const OWNED_ROOM_READ_WINDOW = 4;
 const LEASE_TTL_MS = 60_000;
 const STATUS_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
@@ -96,20 +97,27 @@ async function cleanupUserRoomResources(
 ): Promise<void> {
   const queries = userResourceQueries(firestore, uid);
   const ownedRooms = await queries.ownedRooms.get();
-  for (const roomDoc of ownedRooms.docs) {
+  // Read independent room subcollections in bounded windows and batch the
+  // writes together. Keep lease checks and commits sequential; each room's
+  // parent is deleted only after its children.
+  for (let start = 0; start < ownedRooms.docs.length; start += OWNED_ROOM_READ_WINDOW) {
     await ensureLease?.();
-    const roomId = roomDoc.id;
-    const [members, messages, presence] = await Promise.all([
-      getRoomMembersCollection(roomId, firestore).get(),
-      getRoomMessagesCollection(roomId, firestore).get(),
-      getRoomPresenceCollection(roomId, firestore).get(),
-    ]);
-    await commitBatchedWrites(firestore, [
-      ...members.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
-      ...messages.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
-      ...presence.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
-      (batch) => batch.delete(roomDoc.ref),
-    ], ensureLease);
+    const window = ownedRooms.docs.slice(start, start + OWNED_ROOM_READ_WINDOW);
+    const operations = await Promise.all(window.map(async roomDoc => {
+      const roomId = roomDoc.id;
+      const [members, messages, presence] = await Promise.all([
+        getRoomMembersCollection(roomId, firestore).get(),
+        getRoomMessagesCollection(roomId, firestore).get(),
+        getRoomPresenceCollection(roomId, firestore).get(),
+      ]);
+      return [
+        ...members.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
+        ...messages.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
+        ...presence.docs.map((doc) => (batch: ReturnType<Firestore['batch']>) => batch.delete(doc.ref)),
+        (batch: ReturnType<Firestore['batch']>) => batch.delete(roomDoc.ref),
+      ];
+    }));
+    await commitBatchedWrites(firestore, operations.flat(), ensureLease);
   }
 
   await ensureLease?.();

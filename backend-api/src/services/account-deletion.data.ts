@@ -38,8 +38,10 @@ export function assertOwnedReservation(snapshot: { exists: boolean; data(): unkn
 export async function readDeletionResources(tx: Transaction, firestore: Firestore, uid: string) {
   const { users, usernames } = getFirestoreCollections(firestore);
   const profileRef = users.doc(uid);
-  const profile = await tx.get(profileRef);
-  const owned = await tx.get(usernames.where('uid', '==', uid));
+  const [profile, owned] = await Promise.all([
+    tx.get(profileRef),
+    tx.get(usernames.where('uid', '==', uid)),
+  ]);
   const keys = new Set<string>();
   for (const reservation of owned.docs) {
     if (!keySchema.safeParse(reservation.id).success) return deletionInconsistent();
@@ -60,7 +62,9 @@ export async function readDeletionResources(tx: Transaction, firestore: Firestor
       if (key && key !== derived) return deletionInconsistent();
       key = derived;
     }
-    if (key && assertOwnedReservation(await tx.get(usernames.doc(key)), key, uid)) keys.add(key);
+    // The owned query already verified each matching reservation in this transaction.
+    // A missing key still needs a point read to catch a conflicting owner.
+    if (key && !keys.has(key) && assertOwnedReservation(await tx.get(usernames.doc(key)), key, uid)) keys.add(key);
   }
   return { profileRef, profileExists: profile.exists, usernameKeys: [...keys].sort((left, right) => left < right ? -1 : left > right ? 1 : 0) };
 }

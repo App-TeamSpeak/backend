@@ -68,10 +68,12 @@ export async function createUserProfile(identity: UserIdentity, input: UserBody,
     const usernameRef = usernames.doc(usernameKey);
     return firestore.runTransaction(async (transaction) => {
       assertNoAccountDeletion(await transaction.get(accountDeletions.doc(identity.uid)));
-      const profileSnapshot = await transaction.get(profileRef);
+      const [profileSnapshot, requested] = await Promise.all([
+        transaction.get(profileRef),
+        transaction.get(usernameRef),
+      ]);
       const existing = profileSnapshot.exists ? inspectProfile(profileSnapshot.data(), identity.uid) : null;
       const oldKey = existing?.partial.usernameKey ?? existing?.partial.username?.toLowerCase();
-      const requested = await transaction.get(usernameRef);
       const previous = oldKey && oldKey !== usernameKey ? await transaction.get(usernames.doc(oldKey)) : requested;
       // Never write until ownership and all related reservations have been checked.
       const checkReservation = (snapshot: typeof requested, key: string) => {
