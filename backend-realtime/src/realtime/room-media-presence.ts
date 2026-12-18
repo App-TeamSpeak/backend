@@ -4,6 +4,7 @@ export function createRoomMediaPresence(io: Server) {
   type MediaSnapshotState = {
     members: Set<string>;
     sessions: Record<string, string>;
+    participantNames: Record<string, string | null>;
     media: Record<string, { microphone: boolean; camera: boolean; sharing: boolean }>;
   };
   type Aggregate = {
@@ -50,6 +51,7 @@ export function createRoomMediaPresence(io: Server) {
   function readSnapshotState(socket: Socket, roomId: string): MediaSnapshotState {
     const members = socket.nsp.adapter.rooms.get(roomId) ?? new Set<string>();
     const sessions: Record<string, string> = {};
+    const participantNames: Record<string, string | null> = {};
     const media: Record<string, { microphone: boolean; camera: boolean; sharing: boolean }> = {};
     for (const id of members) {
       const peer = socket.nsp.sockets.get(id);
@@ -57,6 +59,7 @@ export function createRoomMediaPresence(io: Server) {
         const uid = peer.data.user.uid as string;
         if (!sessions[uid]) {
           sessions[uid] = peer.data.mediaSessionId as string;
+          participantNames[uid] = typeof peer.data.authorName === 'string' ? peer.data.authorName.trim() || null : null;
           media[uid] = {
             microphone: !!peer.data.mediaState?.payload.microphone,
             camera: !!peer.data.mediaState?.payload.camera,
@@ -65,7 +68,7 @@ export function createRoomMediaPresence(io: Server) {
         }
       }
     }
-    return { members, sessions, media };
+    return { members, sessions, participantNames, media };
   }
 
   function aggregateAll(socket: Socket, roomId: string, state: MediaSnapshotState) {
@@ -85,7 +88,7 @@ export function createRoomMediaPresence(io: Server) {
   function snapshot(socket: Socket, roomId: string, state = readSnapshotState(socket, roomId)) {
     const revision = ((socket.data.mediaSnapshotRevision as number | undefined) ?? 0) + 1;
     socket.data.mediaSnapshotRevision = revision;
-    return { roomId, sessions: state.sessions, media: state.media, revision, selfSessionId: socket.data.mediaSessionId as string };
+    return { roomId, sessions: state.sessions, participantNames: state.participantNames, media: state.media, revision, selfSessionId: socket.data.mediaSessionId as string };
   }
 
   function aggregate(socket: Socket, roomId: string, uid: string, state = readSnapshotState(socket, roomId)) {

@@ -12,6 +12,7 @@ import { disconnectMeteredRoomSession } from '../services/metered-realtime.servi
 import { setMediaSessionServer } from './media-session-access';
 import { revokeMediaSessionLease } from '../services/media-session-lease.service';
 import { createRoomMediaPresence } from './room-media-presence';
+import { createPresenceSyncQueue } from './presence-sync-queue';
 import { field, report, rejectOperation, type Ack, type Code } from './event-protocol';
 import { registerRoomChatEvents } from './room-chat-events';
 import { registerRoomMediaStateEvents } from './room-media-state-events';
@@ -38,25 +39,15 @@ export function createRealtimeServer(httpServer: HttpServer): Server {
   const access = createAccountAccess();
   let stopping = false;
   const pendingReads = new Set<Promise<void>>();
-  const presenceQueues = new Map<string, Promise<void>>();
-  const schedulePresenceSync = (roomId: string, uid: string) => {
-    const key = `${roomId}:${uid}`;
-    const previous = presenceQueues.get(key) ?? Promise.resolve();
-    const task = previous.then(async () => {
-      await syncRoomPresence(roomId, uid, roomPresence.isUserInRoom(roomId, uid));
-    }).finally(() => {
-      if (presenceQueues.get(key) === task) presenceQueues.delete(key);
-    });
-    presenceQueues.set(key, task);
-    pendingReads.add(task);
-    void task.then(() => { pendingReads.delete(task); });
-  };
+  const presenceQueue = createPresenceSyncQueue((roomId, uid) =>
+    syncRoomPresence(roomId, uid, roomPresence.isUserInRoom(roomId, uid)));
+  const schedulePresenceSync = presenceQueue.schedule;
   const roomWatchers = new Set<() => void>();
   const closeRoomWatchers = () => {
     for (const stop of [...roomWatchers]) stop();
     roomWatchers.clear();
   };
-  lifecycles.set(io, { stop: () => { stopping = true; access.close(); closeRoomWatchers(); }, drain: async () => { await Promise.all([...pendingReads]); } });
+  lifecycles.set(io, { stop: () => { stopping = true; access.close(); closeRoomWatchers(); }, drain: async () => { await Promise.all([...pendingReads]); await presenceQueue.drain(); } });
   const close = io.close.bind(io);
   io.close = ((callback?: (error?: Error) => void) => {
     stopping = true; access.close(); closeRoomWatchers();
