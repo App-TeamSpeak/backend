@@ -12,16 +12,21 @@ import { sprint0Router } from './routes/sprint0.routes';
 export const app = express();
 let acceptingRequests = true;
 export function setApiAcceptingRequests(value: boolean) { acceptingRequests = value; }
-app.use((_request, response, next) => {
-  if (!acceptingRequests) { response.status(503).json({ success: false, code: 'SERVER_STOPPED', message: 'El servidor se está deteniendo.' }); return; }
-  next();
-});
 const corsOrigin = env.CORS_ORIGINS.length
   ? env.CORS_ORIGINS
   : env.NODE_ENV === 'production' ? false : true;
 
 app.use(helmet());
-app.use(cors({ origin: corsOrigin }));
+// Even during graceful shutdown, allow trusted preflight requests and return
+// readable service errors instead of masking them as browser CORS failures.
+app.use(cors({ origin: corsOrigin, maxAge: 300, exposedHeaders: ['Retry-After'] }));
+app.use((_request, response, next) => {
+  if (!acceptingRequests) {
+    response.set('Retry-After', '3').status(503).json({ success: false, code: 'SERVER_STOPPED', message: 'El servicio no está disponible temporalmente.' });
+    return;
+  }
+  next();
+});
 app.use(express.json({ limit: '1mb' }));
 app.get('/api/openapi.json', (_request, response) => response.json(openapi));
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openapi));

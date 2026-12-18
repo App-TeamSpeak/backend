@@ -1,6 +1,7 @@
 import request from 'supertest';
 import { describe, expect, it } from 'vitest';
-import { app } from './app';
+import { app, setApiAcceptingRequests } from './app';
+import { env } from './config/env';
 
 describe('TeamSpeak API base', () => {
   it('responde con el health check en la ruta raíz', async () => {
@@ -13,6 +14,28 @@ describe('TeamSpeak API base', () => {
     const response = await request(app).get('/health');
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ success: true, status: 'ok' });
+  });
+
+  it('preserva CORS y distingue la indisponibilidad temporal durante el apagado', async () => {
+    const origin = env.CORS_ORIGINS[0] ?? 'https://teamspeak-app.vercel.app';
+    setApiAcceptingRequests(false);
+    try {
+      const preflight = await request(app).options('/api/users/me')
+        .set('Origin', origin).set('Access-Control-Request-Method', 'GET')
+        .set('Access-Control-Request-Headers', 'authorization');
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers['access-control-allow-origin']).toBe(origin);
+      expect(preflight.headers['access-control-max-age']).toBe('300');
+      const response = await request(app).get('/api/users/me').set('Origin', origin);
+      expect(response.status).toBe(503);
+      expect(response.headers['access-control-allow-origin']).toBe(origin);
+      expect(response.headers['access-control-expose-headers']).toContain('Retry-After');
+      expect(response.headers['retry-after']).toBe('3');
+      expect(response.body.code).toBe('SERVER_STOPPED');
+      expect((await request(app).get('/health')).status).toBe(503);
+    } finally {
+      setApiAcceptingRequests(true);
+    }
   });
 
   it('publica el contrato OpenAPI', async () => {
