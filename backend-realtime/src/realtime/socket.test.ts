@@ -1237,6 +1237,27 @@ it('includes authorName in room:participant-joined and participantNames in room:
   });
 });
 
+it('returns verified account names to every participant after simultaneous joins', async () => {
+  mocks.requireCompleteProfile
+    .mockResolvedValueOnce({ nombre: 'Juan', apellido: 'Carlos', authorName: 'Juan Carlos' })
+    .mockResolvedValueOnce({ nombre: 'Reinel', apellido: 'Vargas', authorName: 'Reinel Vargas' })
+    .mockResolvedValueOnce({ nombre: 'Ana', apellido: 'Pérez', authorName: 'Ana Pérez' });
+  const juan = await connected('juan');
+  const reinel = await connected('reinel');
+  const ana = await connected('ana');
+  const members = [juan, reinel, ana];
+  await Promise.all(members.map(member => member.request('room:join', { roomId: 'room-names' })));
+  for (const member of members) {
+    await member.wait('room:media-snapshot');
+    const snapshot = member.wait('room:media-snapshot');
+    member.send('room:media-sync');
+    expect(await snapshot).toMatchObject({ roomId: 'room-names', participantNames: {
+      juan: 'Juan Carlos', reinel: 'Reinel Vargas', ana: 'Ana Pérez',
+    } });
+  }
+  expect(mocks.requireCompleteProfile).toHaveBeenCalledTimes(3);
+});
+
 it('emits room:updated only to the connection watching the renamed room', async () => {
   const updates = new Map<string, (room: { name: string }) => void>();
   mocks.watchRoomAccess.mockImplementation((roomId, _uid, _onRevoked, _onError, onUpdated) => {
