@@ -20,6 +20,7 @@ export interface UsernameDocument {
 
 export interface RoomDocument {
   roomId: string;
+  roomCode?: string;
   ownerId: string;
   name: string;
   createdAt: Timestamp;

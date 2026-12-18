@@ -4,8 +4,11 @@ import { assertNoAccountDeletion } from './account-state.service';
 import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, getRoomPresenceCollection, withFirestore } from './firestore.service';
 import { roomParticipantProfile } from './users.service';
 import type { RoomDocument } from './firestore.documents';
+import { ensureRoomCode, reserveRoomCode, resolveRoomId, withRoomCode } from './room-codes.service';
+import { limitRoomCodeJoin } from './room-code-join-limit';
 
-export async function requireRoom(roomId: string, uid: string, db: Firestore) {
+export async function requireRoom(identifier: string, uid: string, db: Firestore) {
+  const roomId = await resolveRoomId(identifier, db);
   // Batch the independent room and membership reads into one Firestore round trip.
   const [room, member] = await db.getAll(
     getFirestoreCollections(db).rooms.doc(roomId),
@@ -17,13 +20,15 @@ export async function requireRoom(roomId: string, uid: string, db: Firestore) {
   return data;
 }
 async function serialize(room: RoomDocument, db: Firestore) {
-  const [members, presence] = await Promise.all([
+  const [members, presence, roomCode] = await Promise.all([
     getRoomMembersCollection(room.roomId, db).count().get(),
     getRoomPresenceCollection(room.roomId, db).count().get(),
+    ensureRoomCode(room, db),
   ]);
   const lastActivityAt = (room.lastActivityAt ?? room.createdAt).toDate().toISOString();
   return {
     ...room,
+    roomCode,
     createdAt: room.createdAt.toDate().toISOString(),
     lastActivityAt,
     participants: members.data().count,
@@ -43,21 +48,23 @@ export async function createRoom(uid: string, name: string, db?: Firestore) {
     const { rooms, accountDeletions } = getFirestoreCollections(firestore);
     const ref = rooms.doc();
     const now = Timestamp.now();
-    const room: RoomDocument = { roomId: ref.id, ownerId: uid, name, createdAt: now, lastActivityAt: now };
     const member = getRoomMembersCollection(ref.id, firestore).doc(uid);
-    await firestore.runTransaction(async transaction => {
+    const room = await withRoomCode(roomCode => firestore.runTransaction(async transaction => {
       assertNoAccountDeletion(await transaction.get(accountDeletions.doc(uid)));
-      transaction.create(ref, room);
-      transaction.create(member, { uid, roomId: ref.id, role: 'host', joinedAt: room.createdAt });
-    });
+      if (!await reserveRoomCode(firestore, transaction, roomCode, ref.id)) return undefined;
+      const document: RoomDocument = { roomId: ref.id, roomCode, ownerId: uid, name, createdAt: now, lastActivityAt: now };
+      transaction.create(ref, document);
+      transaction.create(member, { uid, roomId: ref.id, role: 'host', joinedAt: now });
+      return document;
+    }));
     return serialize(room, firestore);
   }, db);
 }
 export async function getRoom(uid: string, roomId: string, db?: Firestore) { return withFirestore(async firestore => serialize(await requireRoom(roomId, uid, firestore), firestore), db); }
 export async function listRoomParticipants(uid: string, roomId: string, db?: Firestore) {
   return withFirestore(async firestore => {
-    await requireRoom(roomId, uid, firestore);
-    const presence = await getRoomPresenceCollection(roomId, firestore).get();
+    const room = await requireRoom(roomId, uid, firestore);
+    const presence = await getRoomPresenceCollection(room.roomId, firestore).get();
     const userRefs = presence.docs
       .map(document => typeof document.data().uid === 'string' ? document.data().uid as string : document.id)
       .filter((participantUid, index, values) => participantUid.length > 0 && values.indexOf(participantUid) === index)
@@ -80,9 +87,10 @@ function requireOwner(snapshot: DocumentSnapshot<RoomDocument>, uid: string): Ro
   return room;
 }
 
-export async function updateRoom(uid: string, roomId: string, name: string, db?: Firestore) {
+export async function updateRoom(uid: string, identifier: string, name: string, db?: Firestore) {
   return withFirestore(async firestore => {
     const { rooms, accountDeletions } = getFirestoreCollections(firestore);
+    const roomId = await resolveRoomId(identifier, firestore);
     const ref = rooms.doc(roomId);
     const room = await firestore.runTransaction(async transaction => {
       assertNoAccountDeletion(await transaction.get(accountDeletions.doc(uid)));
@@ -95,9 +103,10 @@ export async function updateRoom(uid: string, roomId: string, name: string, db?:
   }, db);
 }
 
-export async function deleteRoom(uid: string, roomId: string, db?: Firestore) {
+export async function deleteRoom(uid: string, identifier: string, db?: Firestore) {
   return withFirestore(async firestore => {
     const { rooms, accountDeletions } = getFirestoreCollections(firestore);
+    const roomId = await resolveRoomId(identifier, firestore);
     const ref = rooms.doc(roomId);
     await firestore.runTransaction(async transaction => {
       assertNoAccountDeletion(await transaction.get(accountDeletions.doc(uid)));
@@ -113,12 +122,14 @@ export async function deleteRoom(uid: string, roomId: string, db?: Firestore) {
 }
 
 export async function joinRoom(uid: string, rawRoomId: string, db?: Firestore) {
-  const roomId = rawRoomId.trim();
-  if (!roomId || roomId.length > 128 || /\/|^\.{1,2}$|^__.*__$/.test(roomId)) {
+  const identifier = rawRoomId.trim();
+  if (!identifier || identifier.length > 128 || /\/|^\.{1,2}$|^__.*__$/.test(identifier)) {
     throw new AppError(400, 'VALIDATION_ERROR', 'Ingresa un identificador de sala válido.');
   }
+  limitRoomCodeJoin(uid, identifier);
   return withFirestore(async firestore => {
     const { rooms, accountDeletions } = getFirestoreCollections(firestore);
+    const roomId = await resolveRoomId(identifier, firestore);
     const roomRef = rooms.doc(roomId);
     const memberRef = getRoomMembersCollection(roomId, firestore).doc(uid);
     const data = await firestore.runTransaction(async transaction => {
