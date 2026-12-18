@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  checkFirestoreConnection,
+  checkFirestoreConnection, withFirestore, withFirestoreRead, waitForFirestoreIdle, maxFirestoreOperations, firestoreReadTimeoutMs,
   getFirestoreCollections,
   getRoomMembersCollection,
   getRoomMessagesCollection,
@@ -98,4 +98,26 @@ describe('Firestore service', () => {
 
     await expect(getSprint0DemoDocument(firestore as never)).resolves.toBeNull();
   });
+});
+
+it('keeps timed-out reads counted until SDK settlement, rejecting overload rather than accumulating requests', async () => {
+  vi.useFakeTimers();
+  try {
+    let release!: () => void;
+    const work = new Promise<void>(resolve => { release = resolve; });
+    const operation = vi.fn(() => work);
+    const reads = Array.from({ length: maxFirestoreOperations }, () =>
+      expect(withFirestoreRead(operation, {} as never)).rejects.toMatchObject({ statusCode: 503 }));
+    const nextOperation = vi.fn(async () => 'ok');
+    await expect(withFirestore(nextOperation, {} as never)).rejects.toMatchObject({ statusCode: 503 });
+    await vi.advanceTimersByTimeAsync(firestoreReadTimeoutMs);
+    await Promise.all(reads);
+    await expect(withFirestore(nextOperation, {} as never)).rejects.toMatchObject({ statusCode: 503 });
+    expect(operation).toHaveBeenCalledTimes(maxFirestoreOperations);
+    expect(nextOperation).not.toHaveBeenCalled();
+    const idle = waitForFirestoreIdle(100);
+    release();
+    await expect(idle).resolves.toBe(true);
+    await expect(withFirestore(nextOperation, {} as never)).resolves.toBe('ok');
+  } finally { vi.useRealTimers(); }
 });

@@ -39,6 +39,7 @@ export const errorHandler: ErrorRequestHandler = (error, _request, response, _ne
   }
 
   if (error instanceof AppError) {
+    if (error.statusCode === 503) response.set('Retry-After', '3');
     response.status(error.statusCode).json({
       success: false,
       code: error.code,

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { env } from '../config/env';
 import { requireActiveAccount, AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
+import { isTransientFirebaseAuthError } from '../services/firebase-auth-errors';
 import { verifyToken } from '../services/firebase-auth.service';
 import { ProfileAuthorizationError, requireCompleteProfile } from '../services/profile-state.service';
 import { ensureRoomAccessible, RoomChatError } from '../services/room-chat.service';
@@ -71,6 +72,10 @@ meteredMediaRouter.post('/:roomId/media-token', async (request, response) => {
     if (error instanceof MediaSessionLeaseError) {
       response.status(error.code === 'MEDIA_SESSION_UNAVAILABLE' ? 503 : 403)
         .json({ success: false, code: error.code, message: 'La sesión multimedia no pudo validarse.' });
+      return;
+    }
+    if (isTransientFirebaseAuthError(error)) {
+      response.set('Retry-After', '3').status(503).json({ success: false, code: 'AUTHORIZATION_UNAVAILABLE', message: 'La autenticación no está disponible.' });
       return;
     }
     response.status(401).json({ success: false, code: 'AUTH_INVALID', message: 'La autenticación no es válida.' });

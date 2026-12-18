@@ -19,7 +19,7 @@ vi.mock('../config/firebase', async (original) => ({
 import { AccountAuthorizationError, withAuthorizationTimeout } from '../services/account-state.service';
 import { env, getWebRtcIceServers } from '../config/env';
 import { RoomChatError } from '../services/room-chat.service';
-import { createRealtimeServer } from './socket';
+import { createRealtimeServer, MAX_IN_FLIGHT_HANDSHAKES } from './socket';
 import { TestSocketClient } from '../integration/socket-client';
 let http: Server; let io: ReturnType<typeof createRealtimeServer>; let origin: string; let clients: TestSocketClient[];
 beforeEach(async () => {
@@ -1560,4 +1560,48 @@ it('reconnect: room watcher failure closes only the affected transport, then rec
   expect(io.sockets.adapter.rooms.get('recovery-room')?.size).toBe(2);
   expect(mocks.ensureRoomAccessible).toHaveBeenCalledWith('recovery-room', 'guest');
   expect(warn).toHaveBeenCalledWith({ event: 'room_observer_unavailable', code: 'AUTHORIZATION_UNAVAILABLE' });
+});
+
+it('classifies temporary Firebase Auth failure as recoverable rather than invalid credentials', async () => {
+  mocks.verifyToken.mockRejectedValueOnce(Object.assign(new Error('PRIVATE'), { code: 'app/network-timeout' }));
+  expect(await client().wait('connect_error')).toMatchObject({ message: 'AUTHORIZATION_UNAVAILABLE' });
+  expect(mocks.requireActiveAccount).not.toHaveBeenCalled();
+  expect(await (await connected()).request('room:join', { roomId: 'recover' })).toEqual({ ok: true });
+});
+
+it('limits full-room snapshot bursts while keeping room state and ordinary chat responsive', async () => {
+  const actor = await connected('actor');
+  const peer = await connected('peer');
+  await actor.request('room:join', { roomId: 'sync-room' });
+  await peer.request('room:join', { roomId: 'sync-room' });
+  await actor.wait('room:media-snapshot');
+  const before = actor.received.filter(([event]) => event === 'room:media-snapshot').length;
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+  try {
+    for (let n = 0; n < 100; n++) actor.send('room:media-sync');
+    expect(await actor.request('chat:send', { text: 'still active' })).toEqual({ ok: true });
+    expect(actor.received.filter(([event]) => event === 'room:media-snapshot').length - before).toBe(8);
+    clock.mockReturnValue(1500);
+    actor.send('room:media-sync');
+    expect(await actor.request('chat:send', { text: 'after refill' })).toEqual({ ok: true });
+    expect(actor.received.filter(([event]) => event === 'room:media-snapshot').length - before).toBe(9);
+  } finally { clock.mockRestore(); }
+});
+
+it('rejects excess handshakes without interrupting an active room; new users enter after capacity returns', async () => {
+  const actor = await connected('active');
+  await actor.request('room:join', { roomId: 'active-room' });
+  const previous = deferred();
+  mocks.verifyToken.mockImplementation(async (token: string) => {
+    await previous.promise;
+    return { uid: token, email_verified: true };
+  });
+  const entrants = Array.from({ length: MAX_IN_FLIGHT_HANDSHAKES }, (_, n) => client({ token: 'entrant-' + n }));
+  await vi.waitFor(() => expect(mocks.verifyToken).toHaveBeenCalledTimes(MAX_IN_FLIGHT_HANDSHAKES + 1));
+  expect(await client({ token: 'overflow' }).wait('connect_error')).toMatchObject({ message: 'AUTHORIZATION_BUSY' });
+  expect(await actor.request('chat:send', { text: 'uninterrupted' })).toEqual({ ok: true });
+  previous.resolve();
+  await Promise.all(entrants.map(entrant => entrant.wait('connect')));
+  const newMember = await connected('new-member');
+  expect(await newMember.request('room:join', { roomId: 'active-room' })).toEqual({ ok: true });
 });
