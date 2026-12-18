@@ -1,23 +1,26 @@
 import { Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createRoomCodeJoinLimiter } from './room-code-join-limit';
+import { generateRoomCode, reserveRoomCode, withRoomCode } from './room-codes.service';
 import { messageHistoryQuerySchema } from '../validators/message.validator';
 import { createMessage, listMessages } from './messages.service';
 import { createRoom, deleteRoom, getRoom, joinRoom, listRoomParticipants, listRooms, updateRoom } from './rooms.service';
 
 type Stored = Record<string, unknown>;
 
-function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: Stored[]; presence?: Stored[]; users?: Stored[]; deletingUid?: string } = {}) {
+function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: Stored[]; presence?: Stored[]; users?: Stored[]; codes?: Stored[]; deletingUid?: string } = {}) {
   const rooms = new Map((initial.rooms ?? []).map(value => [String(value.roomId), value]));
   const members = new Map((initial.members ?? []).map(value => [`${value.roomId}/${value.uid}`, value]));
   const messages = new Map((initial.messages ?? []).map(value => [String(value.messageId), value]));
   const presence = new Map((initial.presence ?? []).map(value => [`${value.roomId}/${value.uid}`, value]));
   const users = new Map((initial.users ?? []).map(value => [String(value.uid), value]));
+  const codes = new Map((initial.codes ?? []).map(value => [String(value.code), value]));
   let generated = 0;
   const countReads = vi.fn();
   const collectionReads = vi.fn();
-  const ref = (kind: 'rooms' | 'members' | 'messages' | 'presence', id?: string, roomId?: string): any => {
+  const ref = (kind: 'rooms' | 'members' | 'messages' | 'presence' | 'roomCodes', id?: string, roomId?: string): any => {
     const key = id ?? `${kind}-${++generated}`;
-    const map = kind === 'rooms' ? rooms : kind === 'members' ? members : kind === 'presence' ? presence : messages;
+    const map = kind === 'roomCodes' ? codes : kind === 'rooms' ? rooms : kind === 'members' ? members : kind === 'presence' ? presence : messages;
     const mapKey = kind === 'members' || kind === 'presence' ? `${roomId}/${key}` : key;
     return {
       id: key,
@@ -29,7 +32,7 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
       collection: vi.fn((name: string) => collection(name === 'members' ? 'members' : name === 'presence' ? 'presence' : 'messages', key)),
     };
   };
-  const collection = (kind: 'rooms' | 'members' | 'messages' | 'presence' | 'accountDeletions' | 'users', roomId?: string): any => ({
+  const collection = (kind: 'rooms' | 'members' | 'messages' | 'presence' | 'roomCodes' | 'accountDeletions' | 'users', roomId?: string): any => ({
     doc: vi.fn((id?: string) => kind === 'accountDeletions'
       ? { id, get: vi.fn(async () => ({ exists: id === initial.deletingUid, data: () => ({ status: 'pending' }) })) }
       : kind === 'users'
@@ -73,7 +76,7 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
     };
   };
   const db = {
-    collection: vi.fn((name: string) => collection(name === 'rooms' ? 'rooms' : name === 'members' ? 'members' : name === 'presence' ? 'presence' : name === 'accountDeletions' ? 'accountDeletions' : name === 'users' ? 'users' : 'messages')),
+    collection: vi.fn((name: string) => collection(name === 'roomCodes' ? 'roomCodes' : name === 'rooms' ? 'rooms' : name === 'members' ? 'members' : name === 'presence' ? 'presence' : name === 'accountDeletions' ? 'accountDeletions' : name === 'users' ? 'users' : 'messages')),
     getAll: vi.fn(async (...refs: any[]) => Promise.all(refs.map(item => item.get()))),
     runTransaction: vi.fn(async (callback: (transaction: any) => unknown) => callback({
       get: vi.fn(async (value: any) => value.get()),
@@ -83,7 +86,7 @@ function database(initial: { rooms?: Stored[]; members?: Stored[]; messages?: St
       set: vi.fn(async (value: any, data: Stored, opts?: { merge?: boolean }) => value.set(data, opts)),
     })),
   } as unknown as Firestore;
-  return { db, rooms, members, messages, presence, countReads, collectionReads };
+  return { db, rooms, members, messages, presence, codes, countReads, collectionReads };
 }
 
 const room = { roomId: 'room-1', ownerId: 'owner', name: 'Sala', createdAt: Timestamp.fromMillis(1) };
@@ -96,6 +99,8 @@ describe('rooms and messages services', () => {
     const result = await createRoom('owner', 'Sala', fake.db);
     expect(result).toMatchObject({ name: 'Sala', participants: 1, connected: 0, lastActivityAt: result.createdAt });
     expect([...fake.rooms.values()]).toHaveLength(1);
+    expect(result.roomCode).toMatch(/^[A-Z]{3}-[0-9]{3}$/);
+    expect(fake.codes.get(result.roomCode)).toEqual({ roomId: result.roomId });
     expect([...fake.members.values()][0]).toMatchObject({ uid: 'owner', role: 'host' });
   });
 
@@ -335,6 +340,55 @@ describe('rooms and messages services', () => {
     const authorRead = vi.mocked(fake.db.getAll).mock.calls[1];
     expect(authorRead).toHaveLength(6);
     expect(authorRead).toEqual(['owner', 'member', 'deleting', 'owner', 'member', 'deleting'].map(id => expect.objectContaining({ id })));
+  });
+
+  it('migrates a legacy room once and accepts both codes without changing room data or permissions', async () => {
+    const original = { ...room, lastActivityAt: Timestamp.fromMillis(2) };
+    const member = { roomId: room.roomId, uid: 'guest', role: 'member' };
+    const message = { roomId: room.roomId, messageId: 'history', senderId: 'guest', text: 'Hola', createdAt: Timestamp.fromMillis(3) };
+    const fake = database({ rooms: [original], members: [member], messages: [message], presence: [{ roomId: room.roomId, uid: 'guest' }] });
+    const first = await getRoom('owner', room.roomId, fake.db);
+    expect(first.roomCode).toMatch(/^[A-Z]{3}-[0-9]{3}$/);
+    expect(await getRoom('guest', first.roomCode.toLowerCase(), fake.db)).toMatchObject({ roomId: room.roomId, roomCode: first.roomCode });
+    expect(await listRooms('owner', fake.db)).toMatchObject([{ roomCode: first.roomCode }]);
+    expect(await joinRoom('guest', first.roomCode, fake.db)).toMatchObject({ roomId: room.roomId, roomCode: first.roomCode });
+    expect(fake.rooms.get(room.roomId)).toEqual({ ...original, roomCode: first.roomCode });
+    expect([...fake.members.values()]).toEqual([member]);
+    expect([...fake.messages.values()]).toEqual([message]);
+    expect(fake.presence.size).toBe(1);
+    await expect(listMessages('guest', first.roomCode, fake.db)).resolves.toMatchObject({ data: [expect.objectContaining({ messageId: 'history', roomId: room.roomId })] });
+    await expect(createMessage('guest', first.roomCode, 'Nuevo mensaje', fake.db)).resolves.toMatchObject({ roomId: room.roomId });
+    expect(fake.codes.size).toBe(1);
+    await expect(getRoom('stranger', first.roomCode, fake.db)).rejects.toMatchObject({ code: 'ROOM_ACCESS_DENIED' });
+    await expect(updateRoom('stranger', first.roomCode, 'No', fake.db)).rejects.toMatchObject({ code: 'ROOM_OWNER_REQUIRED' });
+    await expect(updateRoom('owner', first.roomCode, 'Nuevo', fake.db)).resolves.toMatchObject({ roomCode: first.roomCode });
+    await deleteRoom('owner', first.roomCode, fake.db);
+    expect(fake.codes.has(first.roomCode)).toBe(true);
+    await expect(joinRoom('another', first.roomCode, fake.db)).rejects.toMatchObject({ code: 'ROOM_NOT_FOUND' });
+  });
+
+  it('does not overwrite a reserved code and retries allocation', async () => {
+    const fake = database({ codes: [{ code: 'CTK-123', roomId: 'other' }] });
+    await expect(fake.db.runTransaction(tx => reserveRoomCode(fake.db, tx, 'CTK-123', room.roomId))).resolves.toBe(false);
+    expect(fake.codes.get('CTK-123')).toMatchObject({ roomId: 'other' });
+    const attempt = vi.fn().mockResolvedValueOnce(undefined).mockResolvedValueOnce('reserved');
+    await expect(withRoomCode(attempt)).resolves.toBe('reserved');
+    expect(attempt).toHaveBeenCalledTimes(2);
+    await expect(withRoomCode(async () => undefined)).rejects.toMatchObject({ code: 'ROOM_CODE_UNAVAILABLE' });
+    const legacy = database({ rooms: [{ ...room, roomId: 'ABC-001' }] });
+    await expect(legacy.db.runTransaction(tx => reserveRoomCode(legacy.db, tx, 'ABC-001', 'other'))).resolves.toBe(false);
+    expect(generateRoomCode()).toMatch(/^[A-Z]{3}-[0-9]{3}$/);
+  });
+
+  it('limits short-code guessing while leaving old identifiers and other accounts unaffected', () => {
+    let time = 0;
+    const limit = createRoomCodeJoinLimiter(() => time);
+    for (let index = 0; index < 30; index++) limit('guest', 'ctk-123');
+    expect(() => limit('guest', 'CTK-999')).toThrow(expect.objectContaining({ statusCode: 429 }));
+    expect(() => limit('other', 'CTK-999')).not.toThrow();
+    expect(() => limit('guest', 'oldInternalRoomId')).not.toThrow();
+    time = 60_000;
+    expect(() => limit('guest', 'CTK-999')).not.toThrow();
   });
 
 });

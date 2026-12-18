@@ -250,3 +250,39 @@ En Render conserva el despliegue Docker y configura las tres variables
 `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, `FIREBASE_PRIVATE_KEY` y el origen
 Vercel exacto en `CORS_ORIGINS`. La clave admite saltos de línea escapados.
 Los PR de esta entrega no se fusionan ni despliegan automáticamente por esta tarea.
+
+### Códigos cortos de sala (AAA-000)
+
+Las respuestas de salas incluyen `roomCode` (por ejemplo, `CTK-123`). El campo
+`roomId` sigue siendo la referencia interna estable de Firestore y Realtime.
+Los endpoints REST de salas aceptan el código corto sin distinguir mayúsculas,
+además de los identificadores anteriores. Una invitación sigue requiriendo
+una cuenta activa, verificada y con perfil completo; el código no es una
+contraseña ni una autorización por sí solo.
+
+La creación y la asignación de códigos antiguos reservan el código en
+`roomCodes/{roomCode}` en la misma transacción. No se reutilizan códigos de salas
+eliminadas: un enlace viejo no debe llevar a otra sala. Los códigos se asignan
+automáticamente en las respuestas autorizadas de crear, listar, abrir, editar
+o unirse a salas; no se copian ni renombran documentos o subcolecciones.
+Los intentos de ingreso por código están limitados a 30 por minuto por cuenta
+en cada instancia API; para escalado horizontal se recomienda un limitador
+distribuido adicional.
+
+Para completar anticipadamente la migración de todas las salas antiguas,
+desplegar primero la API y ejecutar desde su entorno administrativo (con las
+credenciales Firebase ya configuradas y el proyecto esperado explícito):
+
+```sh
+cd backend-api
+npm run build
+npm run rooms:backfill-codes -- --project=PROYECTO_FIREBASE --dry-run
+npm run rooms:backfill-codes -- --project=PROYECTO_FIREBASE --apply
+npm run rooms:backfill-codes -- --project=PROYECTO_FIREBASE --dry-run
+```
+
+La última ejecución debe indicar cero pendientes. La operación es idempotente,
+paginada y no cambia los IDs, miembros, mensajes, presencia ni fechas de
+actividad. Puede reanudarse tras un fallo. Desplegar después el frontend:
+las versiones anteriores de frontend siguen funcionando con `roomId` y
+las nuevas muestran y copian `roomCode`.

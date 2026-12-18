@@ -3,6 +3,7 @@ import { AppError } from '../middleware/errors';
 import { assertNoAccountDeletion } from './account-state.service';
 import { getFirestoreCollections, getRoomMembersCollection, getRoomMessagesCollection, withFirestore } from './firestore.service';
 import { requireRoom } from './rooms.service';
+import { resolveRoomId } from './room-codes.service';
 import type { MessageHistoryQuery } from '../validators/message.validator';
 import type { MessageDocument } from './firestore.documents';
 
@@ -52,8 +53,8 @@ export async function listMessages(
   { limit = 50, cursor }: MessageHistoryQuery = {},
 ) {
   return withFirestore(async firestore => {
-    await requireRoom(roomId, uid, firestore);
-    let query = getRoomMessagesCollection(roomId, firestore)
+    const room = await requireRoom(roomId, uid, firestore);
+    let query = getRoomMessagesCollection(room.roomId, firestore)
       .orderBy('createdAt', 'desc')
       .orderBy(FieldPath.documentId(), 'desc');
     if (cursor) {
@@ -82,9 +83,10 @@ export async function listMessages(
     };
   }, db);
 }
-export async function createMessage(uid: string, roomId: string, text: string, db?: Firestore) {
+export async function createMessage(uid: string, identifier: string, text: string, db?: Firestore) {
   return withFirestore(async firestore => {
     const { accountDeletions, rooms } = getFirestoreCollections(firestore);
+    const roomId = await resolveRoomId(identifier, firestore);
     const roomRef = rooms.doc(roomId);
     const memberRef = getRoomMembersCollection(roomId, firestore).doc(uid);
     const ref = getRoomMessagesCollection(roomId, firestore).doc();

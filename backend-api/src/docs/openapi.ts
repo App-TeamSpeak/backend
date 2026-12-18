@@ -95,9 +95,10 @@ export const openapi = {
       },
       Room: {
         type: 'object',
-        required: ['roomId', 'name', 'ownerId', 'createdAt', 'lastActivityAt', 'participants', 'connected'],
+        required: ['roomId', 'roomCode', 'name', 'ownerId', 'createdAt', 'lastActivityAt', 'participants', 'connected'],
         properties: {
-          roomId: { type: 'string', example: 'room_01HXYZ' },
+          roomId: { type: 'string', example: 'room_01HXYZ', description: 'Identificador interno estable para Realtime; no cambia al migrar.' },
+          roomCode: { type: 'string', pattern: '^[A-Z]{3}-[0-9]{3}$', example: 'CTK-123', description: 'Código público único y permanente para compartir la sala.' },
           name: { type: 'string', minLength: 1, maxLength: 80, example: 'Algoritmos' },
           ownerId: { type: 'string', example: 'firebase-user-id' },
           createdAt: { type: 'string', format: 'date-time' },
@@ -371,15 +372,16 @@ export const openapi = {
       post: {
         tags: ['Rooms'],
         security: [{ bearerAuth: [] }],
-        summary: 'Registra el acceso a una sala por su ID',
-        description: 'Requiere una cuenta activa, correo verificado y perfil completo. Crea la membresía si falta. Después, el cliente inicia presencia con room:join en Realtime.',
+        summary: 'Registra el acceso a una sala por su código o ID anterior',
+        description: 'Requiere una cuenta activa, correo verificado y perfil completo. Crea la membresía si falta. El código corto no distingue mayúsculas; los ID largos anteriores mantienen su capitalización. Después, el cliente inicia presencia con room:join en Realtime usando roomId interno.',
         parameters: [{
           name: 'roomId', in: 'path', required: true,
-          description: 'Se recortan los espacios exteriores antes de validar.',
+          description: 'Código corto (CTK-123) o ID anterior. Se recortan los espacios exteriores antes de validar.',
           schema: { type: 'string', minLength: 1, maxLength: 128 },
         }],
         responses: {
           ...roomAccessErrors,
+          429: { description: 'ROOM_JOIN_RATE_LIMIT: demasiados intentos por cuenta.' },
           200: { description: 'Membresía disponible', content: roomResponseContent },
           400: { description: 'VALIDATION_ERROR: identificador inválido' },
           403: { description: 'La cuenta no cumple los requisitos de acceso' },
