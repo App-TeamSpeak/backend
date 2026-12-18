@@ -13,24 +13,21 @@ export const maxConcurrentOtherAuthorizationReads = 64;
 function createReadBudget(limit: number, pool: string) {
   let active = 0;
   let nextWarning = 0;
-  return function start<T>(operation: () => Promise<T>): Promise<T> {
+  return async function start<T>(operation: () => Promise<T>): Promise<T> {
     if (active >= limit) {
       if (Date.now() >= nextWarning) {
         nextWarning = Date.now() + 60_000;
         console.warn({ event: 'authorization_read_saturated', pool, active, limit });
       }
-      return Promise.reject(new AccountAuthorizationError('AUTHORIZATION_UNAVAILABLE'));
+      throw new AccountAuthorizationError('AUTHORIZATION_UNAVAILABLE');
     }
     active++;
-    let work: Promise<T>;
-    try { work = operation(); }
-    catch (error) { work = Promise.reject(error); }
-    return work.finally(() => { active--; });
+    try { return await operation(); }
+    finally { active--; }
   };
 }
 const startAccountRead = createReadBudget(maxConcurrentAccountReads, 'account');
 const startOtherRead = createReadBudget(maxConcurrentOtherAuthorizationReads, 'other');
-
 
 // Separate the caller's deadline from the actual SDK read lifetime.
 export function startAccountAuthorization(uid: string): { authorized: Promise<void>; settled: Promise<void> } {
