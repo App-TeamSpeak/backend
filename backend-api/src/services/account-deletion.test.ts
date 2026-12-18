@@ -87,7 +87,7 @@ function database() {
     },
   });
 
-  const batch = () => {
+  const batch = vi.fn(() => {
     const ops: Array<() => void> = [];
     return {
       delete: (ref: { path: string }) => { ops.push(() => { data.delete(ref.path); }); },
@@ -96,7 +96,7 @@ function database() {
       },
       commit: vi.fn(async () => { ops.forEach((op) => op()); }),
     };
-  };
+  });
 
   const db = {
     projectId,
@@ -107,7 +107,7 @@ function database() {
     batch,
     runTransaction: vi.fn(async (fn: (tx: { get: typeof get; create: typeof create; set: typeof set; delete: typeof del }) => unknown) => fn({ get, create, set, delete: del })),
   };
-  return { db: db as unknown as Firestore, data, create, set, del, get };
+  return { db: db as unknown as Firestore, data, create, set, del, get, batch };
 }
 
 let fake: ReturnType<typeof database>;
@@ -157,6 +157,22 @@ describe('US-05 recoverable & complete account deletion', () => {
       .set('X-Deletion-Status-Token', response.body.data.statusToken);
     expect(statusRes.status).toBe(200);
     expect(statusRes.body).toEqual({ success: true, data: { status: 'completed' } });
+  });
+
+  it('commits groups of independent owned rooms together and preserves foreign data', async () => {
+    for (let index = 0; index < 6; index++) {
+      const roomId = `extra-${index}`;
+      fake.data.set(`rooms/${roomId}`, { roomId, ownerId: uid });
+      fake.data.set(`rooms/${roomId}/members/${uid}`, { uid, roomId });
+      fake.data.set(`rooms/${roomId}/messages/m`, { senderId: uid, roomId });
+    }
+    const result = await remove();
+    expect(result.status).toBe(200);
+    // Seven owned rooms: two bounded groups, plus one foreign cleanup batch.
+    expect(fake.batch).toHaveBeenCalledTimes(3);
+    expect([...fake.data.keys()].some(path => path.startsWith('rooms/extra-') || path.startsWith('rooms/room-owned'))).toBe(false);
+    expect(fake.data.has('rooms/room-foreign')).toBe(true);
+    expect(fake.data.get('rooms/room-foreign/messages/m-2')?.senderId).toBe('user-b');
   });
 
   it('rejects unknown statusToken with 404 without leaking account existence', async () => {

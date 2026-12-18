@@ -29,6 +29,22 @@ describe('user profiles service (mock transactions, not a concurrency integratio
     expect(fake.create.mock.calls[0][1]).toEqual({ uid: identity.uid, usernameKey: 'ana_user1' });
     expect(fake.get.mock.invocationCallOrder[1]).toBeLessThan(fake.create.mock.invocationCallOrder[0]);
   });
+  it('starts the username read while the profile read is still pending, after the account guard', async () => {
+    const fake = database();
+    let finishProfile!: (value: { exists: boolean; data: () => undefined }) => void;
+    fake.get.mockImplementation(async ref => {
+      const name = (ref as unknown as { name: string }).name;
+      if (name === 'users') return new Promise(resolve => { finishProfile = resolve; });
+      return { exists: false, data: () => undefined };
+    });
+    const creating = createUserProfile(identity, body, fake.db);
+    await vi.waitFor(() => expect(fake.get).toHaveBeenCalledTimes(3));
+    expect(fake.get.mock.calls.map(([ref]) => (ref as unknown as { name: string }).name)).toEqual(['accountDeletions', 'users', 'usernames']);
+    expect(fake.create).not.toHaveBeenCalled();
+    finishProfile({ exists: false, data: () => undefined });
+    await expect(creating).resolves.toMatchObject({ created: true });
+  });
+
   it('reserves lowercase keys while preserving display spelling', async () => {
     const fake = database();
     const result = await createUserProfile(identity, { ...body, username: 'Ana-User1' }, fake.db);
